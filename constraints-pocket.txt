@@ -1,0 +1,8 @@
+# Getestete Versionen fuer Pocket TTS (Stand 2026-12, Python 3.13, aarch64). Festgelegt sind nur die
+# empfindlichen Pakete; alles Uebrige waehlt pip passend dazu. Aenderungen nur nach einem Test.
+pocket-tts==4.0.1
+tokenizers==0.23.3
+torch==2.15.0
+huggingface_hub==2.7.0
+sentencepiece==0.2.3
+numpy<3

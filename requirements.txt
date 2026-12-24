@@ -1,0 +1,6 @@
+# Laufzeit-Abhaengigkeiten der Weboberflaeche (das Installationsskript richtet sie selbst in einer venv ein)
+flask>=2.3
+# Sprachausgabe und weitere Engines werden vom Installationsskript installiert:
+#   piper-tts          lokale Stimmen (Standard)
+#   edge-tts, gTTS     optionale Online-Stimmen
+#   coqui-tts, torch   optionale lokale KI-Stimmen (gross)

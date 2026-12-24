@@ -1,0 +1,3087 @@
+diff --git a/THIRD_PARTY.md b/THIRD_PARTY.md
+index dd77868..17fd2e3 100644
+--- a/THIRD_PARTY.md
++++ b/THIRD_PARTY.md
+@@ -20,6 +20,7 @@ Wissen und ohne Gewähr, bitte bei den jeweiligen Projekten nachprüfen.
+ | [edge-tts](https://github.com/rany2/edge-tts), [gTTS](https://github.com/pndurette/gTTS) | optional online voices | LGPL-3.0, MIT – the online services have their own terms |
+ | Azure AI Speech | optional online voices | commercial service, own terms and quotas |
+ | [Coqui TTS](https://github.com/idiap/coqui-ai-TTS), Hugging Face models | optional local AI voices | MPL-2.0; **models have their own licences, some non-commercial** |
++| [Kyutai Pocket TTS](https://github.com/kyutai-labs/pocket-tts) | optional offline AI voices (`--with-pocket`) | code and model: see the project (MIT / CC BY 4.0 according to third-party sources – please verify); **the voices differ, see below** |
+ | [7-Zip](https://www.7-zip.org/) | encrypted archives | LGPL (with unRAR restriction) |
+ | [Calibre](https://calibre-ebook.com/), [Pandoc](https://pandoc.org/) | optional extra file formats | GPL-3.0, GPL-2.0+ |
+ 
+@@ -29,3 +30,24 @@ werden dürfen.
+ 
+ **Book content:** you are responsible for having the right to convert the books you upload (copyright, DRM).
+ Für die Rechte an den hochgeladenen Büchern bist du selbst verantwortlich.
++
++## Pocket TTS voices / Pocket-TTS-Stimmen
++
++Pocket TTS uses short recordings as voice templates (listed on [kyutai.org/tts](https://kyutai.org/tts) and in the
++[voice repository](https://huggingface.co/kyutai/tts-voices), where the licence of each voice is documented).
++Wir bieten alle 24 Stimmen der Demoseite an; jede Person entscheidet selbst, welche sie benutzt.
++Die Angaben unten stammen teils aus Drittquellen und sind **nicht geprüft** – vor einer Veröffentlichung der
++Hörbücher bitte beim Kyutai-Stimmenarchiv nachlesen.
++
++| Voices | Source dataset | Licence (to be verified) |
++|---|---|---|
++| jane, anna, azelma, charles, eponine, eve, fantine, george, mary, michael, paul, vera | VCTK | CC BY 4.0 – attribution required |
++| bill_boerst, caro_davy, peter_yearsley, stuart_bell | voice-zero | CC0 (according to Kyutai's page) |
++| jean | EARS | **CC BY-NC 4.0 – non-commercial only** |
++| estelle, giovanni, lola, rafael | Unmute / Common Voice | CC0 (third-party source) |
++| alba, daan, juergen | – | **licence not found, please check** |
++
++The language model speaks the text (e.g. `german`); a voice only gives the sound. How well a voice sounds in a
++given language has to be judged by listening. Eigene Referenzaufnahmen (Voice-Cloning) sind noch nicht eingebaut;
++nur Stimmen verwenden, für die eine Einwilligung vorliegt.
++
+diff --git a/constraints-pocket.txt b/constraints-pocket.txt
+new file mode 100644
+index 0000000..f5c7456
+--- /dev/null
++++ b/constraints-pocket.txt
+@@ -0,0 +1,8 @@
++# Getestete Versionen fuer Pocket TTS (Stand 2026-12, Python 3.13, aarch64). Festgelegt sind nur die
++# empfindlichen Pakete; alles Uebrige waehlt pip passend dazu. Aenderungen nur nach einem Test.
++pocket-tts==4.0.1
++tokenizers==0.23.3
++torch==2.15.0
++huggingface_hub==2.7.0
++sentencepiece==0.2.3
++numpy<3
+diff --git a/install-pdf2mp3.sh b/install-pdf2mp3.sh
+index 6bd9f94..a44f908 100755
+--- a/install-pdf2mp3.sh
++++ b/install-pdf2mp3.sh
+@@ -15,6 +15,8 @@
+ # Optionen:
+ #   --with-coqui     zusaetzlich Coqui-Stimmen (offline, schwer: PyTorch, mehrere GB)
+ #   --with-hf        zusaetzlich Hugging-Face-Modelle (offline, schwer)
++#   --with-pocket    zusaetzlich Kyutai Pocket TTS (offline, CPU, eigene Umgebung; Modell und Stimmen
++#                    werden beim Einrichten von den offiziellen Quellen geladen)
+ #   --all            beides
+ #   --no-tts         ohne /opt/tts: nur Piper (schlanke Installation)
+ #   --voices-only    nur Stimmen nachinstallieren, ohne alles andere
+@@ -63,7 +65,7 @@ set -euo pipefail
+ APP_DIR="$HOME/pdf2mp3"
+ VENV="$HOME/piper-env"
+ TTS_ROOT="${TTS_ROOT:-/opt/tts}"
+-WITH_TTS=1; WITH_COQUI=0; WITH_HF=0; VOICES_ONLY=0; INTERNATIONAL=0
++WITH_TTS=1; WITH_COQUI=0; WITH_HF=0; WITH_POCKET=0; VOICES_ONLY=0; INTERNATIONAL=0
+ INSTANCE=""; DO_UPDATE=0; NO_SWAP=0; SERVICE="pdf2mp3"; DATA_DIR=""; PORT_FROM_USER="${PORT:-}"
+ VOICE_DIR=""   # wird nach dem Lesen der Optionen gesetzt
+ PORT="${PORT:-8080}"
+@@ -88,6 +90,7 @@ if [ "$SCRIPT_VERSION" != "$PY_V" ] || [ "$PY_V" != "$WEB_V" ]; then
+   exit 1
+ fi
+ USER_NAME="$(id -un)"
++export TTS_RUN_USER="$USER_NAME"   # fuer das TTS-Teilskript (laeuft als root): Eigentuemer der Stimmen-Speicher
+ 
+ say()  { printf '\n\033[1m== %s\033[0m\n' "$*"; }
+ warn() { printf '\033[33mHinweis: %s\033[0m\n' "$*"; }
+@@ -149,6 +152,7 @@ TTS_ROOT="${TTS_ROOT:-/opt/tts}"
+ PIPER_VERSION="2023.11.14-2"          # Release von github.com/rhasspy/piper
+ WITH_COQUI=0
+ WITH_HF=0
++WITH_POCKET=0
+ SCRIPT_PATH="$(readlink -f "$0")"
+ 
+ # ------------------------------- Ausgabe-Helfer ------------------------------
+@@ -179,6 +183,7 @@ while [ $# -gt 0 ]; do
+   case "$1" in
+     --with-coqui) WITH_COQUI=1 ;;
+     --with-hf)    WITH_HF=1 ;;
++    --with-pocket) WITH_POCKET=1 ;;
+     --all)        WITH_COQUI=1; WITH_HF=1 ;;
+     --root)       [ -n "${2:-}" ] || die "--root braucht einen Pfad"; TTS_ROOT="$2"; shift ;;
+     -h|--help)    usage ;;
+@@ -263,6 +268,9 @@ COQUI_MODELS=(
+   tts_models/en/ljspeech/vits
+ )
+ 
++# Pocket-TTS-Sprachmodelle (bei --with-pocket; je Sprache ein Modell, Stimmen werden mitgeladen)
++POCKET_LANGS=(german)
++
+ # Hugging-Face-Modelle (bei --with-hf; MMS-Lizenz: CC-BY-NC, nur nicht-kommerziell!)
+ HF_MODELS=(
+   facebook/mms-tts-deu
+@@ -361,10 +369,11 @@ mod_ml_env() {
+   [ -x "$MLVENV/bin/python" ] || must python3 -m venv "$MLVENV"
+   must "$MLVENV/bin/pip" install --quiet --upgrade pip
+   info "Installiere PyTorch (CPU) – das dauert und braucht mehrere GB ..."
+-  if [ "$ARCH" = "x86_64" ]; then
+-    must "$MLVENV/bin/pip" install --quiet torch torchaudio --index-url https://download.pytorch.org/whl/cpu
+-  else
+-    must "$MLVENV/bin/pip" install --quiet torch torchaudio
++  # CPU-Index auch auf ARM: das PyPI-Paket fuer aarch64 zieht sonst grosse, hier nutzlose NVIDIA-CUDA-Bibliotheken
++  if ! "$MLVENV/bin/pip" install --quiet --retries 10 --timeout 120 torch torchaudio \
++        --index-url https://download.pytorch.org/whl/cpu; then
++    warn "PyTorch-CPU-Pakete nicht erhaltbar. Ausweichversion von PyPI (auf ARM mit grossen CUDA-Zusatzpaketen) ..."
++    must "$MLVENV/bin/pip" install --quiet --retries 10 --timeout 120 torch torchaudio
+   fi
+   must "$MLVENV/bin/pip" install --quiet coqui-tts transformers scipy soundfile huggingface_hub
+ }
+@@ -399,6 +408,98 @@ PY
+   done
+ }
+ 
++# --- 5b) Pocket TTS (Kyutai): eigene, schlanke Umgebung ------------------------
++mod_pocket() {
++  local pv="$TTS_ROOT/venv-pocket" l pocket_failed=0
++  # Getestete Paketversionen (gleicher Inhalt wie constraints-pocket.txt im Projekt)
++  local cons="$TTS_ROOT/pocket-constraints.txt"
++  cat > "$cons" <<'POCKET_CONSTRAINTS_EOF'
++# Getestete Versionen fuer Pocket TTS (Stand 2026-12, Python 3.13, aarch64). Festgelegt sind nur die
++# empfindlichen Pakete; alles Uebrige waehlt pip passend dazu. Aenderungen nur nach einem Test.
++pocket-tts==4.0.1
++tokenizers==0.23.3
++torch==2.15.0
++huggingface_hub==2.7.0
++sentencepiece==0.2.3
++numpy<3
++POCKET_CONSTRAINTS_EOF
++  # Eine halb fertige oder fremde Umgebung (z. B. von einem abgebrochenen Versuch) wird neu angelegt
++  if [ -x "$pv/bin/python" ] && ! "$pv/bin/python" -c "import torch, numpy, pocket_tts" 2>/dev/null; then
++    warn "Die vorhandene Pocket-Umgebung ist unvollstaendig und wird neu angelegt."
++    rm -rf "$pv"
++  fi
++  [ -x "$pv/bin/python" ] || must python3 -m venv "$pv"
++  # Grosse Pakete (PyTorch) brechen bei schwachem Netz oder WLAN oft mitten im Download ab: mehrere Anlaeufe
++  pip_retry() {
++    local n extra=()
++    "$pv/bin/pip" install --help 2>/dev/null | grep -q -- '--resume-retries' && extra=(--resume-retries 20)
++    for n in 1 2 3; do
++      "$pv/bin/pip" install --quiet --retries 10 --timeout 120 "${extra[@]}" "$@" && return 0
++      warn "pip-Download fehlgeschlagen (Versuch $n von 3). Neuer Versuch in 10 Sekunden ..."
++      sleep 10
++    done
++    return 1
++  }
++  must pip_retry --upgrade pip
++  info "Installiere PyTorch (CPU) und Pocket TTS - das sind mehrere hundert MB, bitte Geduld ..."
++  # Wichtig: Immer den CPU-Index verwenden, auch auf ARM (Raspberry Pi). Das normale PyPI-Paket fuer aarch64
++  # zieht sonst mehrere hundert MB NVIDIA-CUDA-Bibliotheken (nvidia-cublas ...), die ohne NVIDIA-Grafikkarte
++  # nutzlos sind und auf schwachem Netz oft den Download abbrechen lassen.
++  if ! pip_retry -c "$cons" torch --index-url https://download.pytorch.org/whl/cpu; then
++    warn "Getestete PyTorch-Version nicht erhaeltlich (andere Python-Version?). Es wird die neueste CPU-Version genommen ..."
++    if ! pip_retry torch --index-url https://download.pytorch.org/whl/cpu; then
++      warn "PyTorch-CPU-Paket nicht erhaltbar. Ausweichversion von PyPI (auf ARM mit grossen CUDA-Zusatzpaketen) ..."
++      must pip_retry torch
++    fi
++  fi
++  # "tokenizers<1": Version 1.0 hat die Funktion get_vocab_size entfernt, die Pocket TTS 4.0.1 aufruft
++  # ("AttributeError ... get_vocab_size"). Gilt auch bei einer schon vorhandenen Umgebung (stuft zurueck).
++  if ! pip_retry -c "$cons" pocket-tts; then
++    warn "Getestete Paketversionen nicht erhaeltlich. Es werden neuere genommen (kann instabil sein)."
++    must pip_retry pocket-tts "tokenizers>=0.21,<1"
++  fi
++  if ! "$pv/bin/python" -c "import torch, numpy, pocket_tts" 2>/dev/null; then
++    err "Pocket TTS ist nach der Installation nicht importierbar. Details im Log: $LOG"
++    "$pv/bin/python" -c "import torch, numpy, pocket_tts" 2>&1 | tail -5 || true
++    return 1
++  fi
++  # shellcheck disable=SC1090
++  source "$CONF"
++  for l in "${POCKET_LANGS[@]:-german}"; do
++    info "Pocket-TTS-Sprachmodell und Stimme laden: $l"
++    HF_HOME="$TTS_ROOT/voices/pocket" HF_HUB_DISABLE_TELEMETRY=1 "$pv/bin/python" - "$l" <<'PY' \
++      || { err "Pocket-TTS-Sprachmodell '$l' konnte nicht geladen werden (Meldung siehe oben). Pocket TTS ist NICHT einsatzbereit."; pocket_failed=1; continue; }
++import sys
++from pocket_tts import TTSModel
++m = TTSModel.load_model(language=sys.argv[1])
++# alle Stimmen der Kyutai-Demoseite vorab laden, damit spaeter kein Internet noetig ist
++# (Liste wie POCKET_VOICES in pdf2mp3.py)
++voices = ["jane", "alba", "bill_boerst", "caro_davy", "peter_yearsley", "stuart_bell", "anna", "azelma",
++          "charles", "eponine", "eve", "fantine", "george", "mary", "michael", "paul", "vera", "jean",
++          "daan", "estelle", "giovanni", "juergen", "lola", "rafael"]
++missing = []
++for v in voices:
++    try:
++        m.get_state_for_audio_prompt(v)
++    except Exception as e:
++        missing.append(v + " (" + str(e)[:60] + ")")
++print("Stimmen geladen:", len(voices) - len(missing), "von", len(voices))
++if missing:
++    print("Nicht geladen:", ", ".join(missing))
++PY
++  done
++  # Der Dienst laeuft als normaler Benutzer: Zwischenspeicher (Hugging-Face-Cache) muss ihm gehoeren,
++  # sonst scheitern spaetere Nachladungen mit "Permission denied"
++  local run_user="${TTS_RUN_USER:-${SUDO_USER:-}}"
++  if [ -n "$run_user" ] && [ "$run_user" != "root" ]; then
++    chown -R "$run_user": "$TTS_ROOT/voices/pocket" \
++      || warn "Stimmen-Speicher konnte nicht an '$run_user' uebergeben werden. Reparatur: sudo chown -R $run_user: $TTS_ROOT/voices/pocket"
++  else
++    warn "Benutzer des Dienstes nicht ermittelbar. Falls Hoerproben mit 'Keine Schreibrechte' scheitern: sudo chown -R BENUTZER: $TTS_ROOT/voices/pocket"
++  fi
++  [ "$pocket_failed" = 0 ] || return 1
++}
++
+ # --- 6) Wrapper-Befehl "tts" -------------------------------------------------
+ mod_wrapper() {
+   local w="$TTS_ROOT/bin/tts"
+@@ -650,6 +751,10 @@ if [ "$WITH_COQUI" = 1 ] || [ "$WITH_HF" = 1 ]; then
+   fi
+ fi
+ 
++if [ "$WITH_POCKET" = 1 ]; then
++  run_module "Pocket TTS" mod_pocket || true
++fi
++
+ run_module "tts-Befehl"         mod_wrapper || true
+ 
+ chmod -R a+rX "$TTS_ROOT" 2>/dev/null || true
+@@ -675,6 +780,7 @@ run_tts_installer() {
+   write_tts_installer "$t"
+   [ "$WITH_COQUI" = 1 ] && args+=(--with-coqui)
+   [ "$WITH_HF" = 1 ] && args+=(--with-hf)
++  [ "$WITH_POCKET" = 1 ] && args+=(--with-pocket)
+   if sudo env LANGS="$VOICE_LANGS" bash "$t" "${args[@]}"; then
+     echo "Die systemweite Sprachausgabe-Umgebung ist eingerichtet ($TTS_ROOT). Test: tts test \"Hallo, Welt!\""
+   else
+@@ -785,7 +891,9 @@ next_free_port() {   # naechster freier Port ab $1
+   echo "$p"
+ }
+ installed_version() {   # Version einer vorhandenen Installation in $1 (leer, wenn keine)
+-  grep -m1 '^__version__' "$1/pdf2mp3.py" 2>/dev/null | sed 's/.*"\(.*\)".*/\1/'
++  # "|| true": ohne vorhandene Installation findet grep nichts; mit "set -e" + "pipefail" wuerde das Skript
++  # sonst bei einer Neuinstallation ohne jede Meldung abbrechen
++  { grep -m1 '^__version__' "$1/pdf2mp3.py" 2>/dev/null | sed 's/.*"\(.*\)".*/\1/'; } || true
+ }
+ 
+ # ---------------------------------------------------------------- Pruefungen
+@@ -796,6 +904,7 @@ while [ $# -gt 0 ]; do
+     --voices-only) VOICES_ONLY=1 ;;
+     --with-coqui)  WITH_COQUI=1 ;;
+     --with-hf)     WITH_HF=1 ;;
++    --with-pocket) WITH_POCKET=1 ;;
+     --all)         WITH_COQUI=1; WITH_HF=1 ;;
+     --no-tts)      WITH_TTS=0 ;;
+     --international) INTERNATIONAL=1 ;;
+@@ -845,6 +954,10 @@ NEW_VERSION="$(grep -m1 '^__version__' "$SRC/pdf2mp3.py" | sed 's/.*"\(.*\)".*/\
+ OLD_VERSION="$(installed_version "$APP_DIR")"
+ if [ -z "$INSTANCE" ] && [ -n "$OLD_VERSION" ] && [ "$OLD_VERSION" != "$NEW_VERSION" ] && [ "$SRC" != "$APP_DIR" ] && [ "$DO_UPDATE" != 1 ]; then
+   say "Es ist schon eine Installation vorhanden (Version $OLD_VERSION, Ordner $APP_DIR)"
++  if [ "$WITH_POCKET" = 1 ]; then
++    echo "HINWEIS: Fuer eine saubere Installation von PDF2MP3 Pocket die alte Version ZUERST entfernen:"
++    echo "         bash install-pdf2mp3.sh --uninstall     (danach dieses Skript noch einmal starten)"
++  fi
+   echo "Diese Version ist $NEW_VERSION. Du kannst:"
+   echo "  [P] PARALLEL daneben installieren (empfohlen bei einer grundlegend neuen Version):"
+   echo "      eigener Ordner, eigener Dienst, eigene Daten und ein ANDERER PORT; die alte bleibt wie sie ist"
+@@ -962,6 +1075,8 @@ say "5/8 Programmdateien nach $APP_DIR kopieren"
+ mkdir -p "$APP_DIR"
+ if [ "$SRC" != "$APP_DIR" ]; then
+   cp "$SRC/pdf2mp3.py" "$SRC/webui.py" "$APP_DIR/"
++  # mitgelieferte Aussprache-Standardbibliotheken (lexika/<sprache>.txt)
++  if [ -d "$SRC/lexika" ]; then rm -rf "$APP_DIR/lexika"; cp -r "$SRC/lexika" "$APP_DIR/lexika"; fi
+ fi
+ 
+ # --------------------------------------------------------- 5. Swap
+@@ -1055,7 +1170,7 @@ elif [ -f "$ENV_FILE" ]; then
+   printf 'PORT=%s\nOCR_JOBS=%s\nTTS_ROOT=%s\n' "$PORT" "$OCR_JOBS" "$TTS_ROOT" >> "$ENV_FILE"
+   [ -z "$INSTANCE" ] || printf 'PDF2MP3_INSTANCE=%s\nPDF2MP3_DATA=%s\n' "$INSTANCE" "$DATA_DIR" >> "$ENV_FILE"
+ fi
+-for _pair in "ONLINE_JOBS:PDF2MP3_ONLINE_JOBS" "RESERVED_CORES:PDF2MP3_RESERVED_CORES" "PARALLEL:PDF2MP3_PARALLEL" "CPU_PROTECT:PDF2MP3_CPU_PROTECT"; do   # Zahlenwerte fuers Programm
++for _pair in "ONLINE_JOBS:PDF2MP3_ONLINE_JOBS" "RESERVED_CORES:PDF2MP3_RESERVED_CORES" "PARALLEL:PDF2MP3_PARALLEL" "CPU_PROTECT:PDF2MP3_CPU_PROTECT" "POCKET_THREADS:PDF2MP3_POCKET_THREADS"; do   # Zahlenwerte fuers Programm
+   _src="${_pair%%:*}"; _dst="${_pair#*:}"
+   if [ -n "${!_src:-}" ]; then
+     sed -i "/^$_dst=/d" "$ENV_FILE"; echo "$_dst=${!_src//[!0-9]/}" >> "$ENV_FILE"
+diff --git a/lexika/de.txt b/lexika/de.txt
+new file mode 100644
+index 0000000..ee6d982
+--- /dev/null
++++ b/lexika/de.txt
+@@ -0,0 +1,390 @@
++# Standard-Aussprachebibliothek Deutsch (mitgeliefert; eigene Einträge unter „Aussprache-Wörterbuch“ haben Vorrang).
++# Format: links wie im Buch, rechts so gesprochen. Ganze Wörter, Groß-/Kleinschreibung zählt.
++# Zahlen, Jahreszahlen, Daten, Uhrzeiten, Prozent und Euro schreibt das Programm selbst im Zusammenhang aus;
++# deshalb stehen hier keine einzelnen Zahlen.
++
++# Deutsche Abkürzungen
++Goethe = Gö-te
++EU = E U
++USA = U S A
++UK = U K
++UN = U N
++UNO = U N O
++NATO = Na To
++GmbH = Ge em be ha
++AG = A Ge
++KG = Ka Ge
++UG = U Ge
++e.V. = eingetragener Verein
++z.B. = zum Beispiel
++d.h. = das heißt
++u.a. = unter anderem
++usw. = und so weiter
++etc. = et cetera
++bzw. = beziehungsweise
++inkl. = inklusive
++exkl. = exklusive
++ca. = zirka
++ggf. = gegebenenfalls
++Nr. = Nummer
++Dr. = Doktor
++Prof. = Professor
++Hbf = Hauptbahnhof
++Bhf = Bahnhof
++ICE = I C E
++IC = I C
++RE = R E
++S-Bahn = S Bahn
++U-Bahn = U Bahn
++ÖPNV = Ö P N V
++PKW = P K W
++LKW = L K W
++KFZ = K F Z
++TÜV = T Ü V
++ADAC = A D A C
++ARD = A R D
++ZDF = Z D F
++DHL = D H L
++DPD = D P D
++DB = D B
++BVG = B V G
++BGB = B G B
++StVO = S T V O
++DSGVO = D S G V O
++DIN = D I N
++PDF = P D F
++DVD = D V D
++USB = U S B
++WLAN = W L A N
++LAN = L A N
++HDMI = H D M I
++CPU = C P U
++GPU = G P U
++RAM = R A M
++SSD = S S D
++HDD = H D D
++KI = K I
++IT = I T
++EDV = E D V
++FAQ = F A Q
++AGB = A G B
++PIN = P I N
++TAN = T A N
++IBAN = I B A N
++BIC = B I C
++SMS = S M S
++MMS = M M S
++GPS = G P S
++TTS = T T S
++AI = Eih Aih
++API = Eih Pi Aih
++CEO = Sie Ih Oh
++CFO = Sie Eff Oh
++COO = Sie Oh Oh
++CTO = Sie Tii Oh
++DIY = Dii Aih Waih
++ASAP = Eih Ess Eih Pii
++BTW = Bii Tii Dabbelju
++FYI = Eff Waih Aih
++LOL = Ell Oh Ell
++OMG = Oh Em Dschii
++VIP = Wii Aih Pii
++URL = Juh Arr Ell
++WWW = Dabbelju Dabbelju Dabbelju
++SEO = Ess Ih Oh
++KPI = Keh Pii Aih
++ROI = Arr Oh Aih
++CRM = Sie Arr Em
++ERP = Ih Arr Pii
++LLM = Ell Ell Em
++GPT = Dschii Pii Tii
++ChatGPT = Tschät Dschii Pii Tii
++OpenAI = Open Eih Aih
++Google = Guhgel
++YouTube = Juh Tjub
++Microsoft = Maikrosoft
++Windows = Windohs
++Apple = Äppel
++iPhone = Eih Fohn
++iPad = Eih Päd
++Bluetooth = Bluutuh
++Wi-Fi = Waih Faih
++Software = Softwähr
++Hardware = Hardwähr
++Update = Apdejt
++Upgrade = Apgrejd
++Download = Daunlohd
++Upload = Aploht
++Backup = Bäckapp
++Browser = Brauser
++Server = Sörwer
++Online = Onlein
++Offline = Offlein
++Streaming = Strieming
++Podcast = Podkässt
++Newsletter = Njuhsletter
++Dashboard = Dähschbord
++Login = Log-in
++Logout = Log-aut
++Website = Websait
++Homepage = Houmpäidsch
++Smartphone = Smartfohn
++SaaS = Säss
++Portemonnaie = Port-mon-nee
++Rhythmus = Rüt-mus
++Standard = Schtan-dart
++Spezial = Schpe-tsi-al
++Spezialist = Schpe-tsi-a-list
++China = Chi-na
++Chemie = Che-mie
++Chef = Scheff
++Charakter = Ka-rak-ter
++Chance = Schangs
++Restaurant = Res-to-rang
++Büro = Bü-roh
++Genre = Schang-re
++Debüt = De-büh
++Accessoire = Ak-sess-war
++Boulevard = Bu-le-war
++Cousin = Ku-seng
++Cousine = Ku-sie-ne
++Croissant = Kroa-sang
++Dessert = De-sähr
++Etage = E-tah-sche
++Friseur = Fri-sör
++Jalousie = Scha-lu-sie
++Journal = Schur-nal
++Ingenieur = In-sche-njör
++Regisseur = Re-sis-sör
++Repertoire = Re-per-toahr
++Rendezvous = Rang-de-wuh
++Souvenir = Su-we-niehr
++Visage = Wi-sah-sche
++Quarantäne = Ka-ran-tä-ne
++Psychologie = Psü-cho-lo-gie
++Psyche = Psü-che
++Szenario = Sse-na-rio
++Szene = Sseh-ne
++Theorie = Te-o-rie
++Thema = Teh-ma
++Theater = Te-a-ter
++These = Teh-se
++Business = Bisness
++Meeting = Miiting
++Marketing = Marketing
++Management = Mänidschment
++Computer = Kompjuter
++Design = Disain
++Designer = Disainer
++Lifestyle = Laifsteil
++Highlight = Hailait
++Workflow = Wörk-flou
++Know-how = Noh-hau
++Feedback = Fiedbäck
++Sale = Sähl
++Support = Sappohrt
++Service = Sörwiss
++Customer = Kas-to-mer
++Content = Kontent
++Creator = Kri-ejter
++Influencer = Influ-änser
++Follower = Follower
++Tutorial = Tju-to-ri-el
++Challenge = Tschällendsch
++Performance = Per-for-mäns
++Award = Ä-wort
++Event = Iwent
++Team = Tiem
++Job = Dschobb
++Office = Of-fiss
++Company = Kam-pa-ni
++Brand = Bränd
++Image = Im-idsch
++Campaign = Käm-pein
++Trend = Tränd
++Deadline = Dedlain
++Roadmap = Rohd-mäpp
++Workshop = Wörkshop
++# Zusätzliche schwierige deutsche Wörter
++Access = Äk-sess
++Akquise = A-kwi-se
++Analyse = A-na-lü-se
++Authentisch = Au-ten-tisch
++Bürokratie = Bü-ro-kra-tie
++Celsius = Zel-zi-us
++Chronologie = Kro-no-lo-gie
++Defizit = De-fi-zit
++Effektiv = Ef-fek-tief
++Effizienz = Ef-fi-zi-enz
++Enthusiasmus = En-tu-si-as-mus
++Exklusiv = Eks-klu-sief
++Existenz = Eks-is-tenz
++Faszination = Fas-zi-na-tsion
++Frequenz = Fre-kwenz
++Hierarchie = Hi-e-rar-chie
++Identität = I-den-ti-tät
++Initiative = I-ni-tsi-a-ti-ve
++Konsequenz = Kon-se-kwenz
++Kreativität = Kre-a-ti-vi-tät
++Mentalität = Men-ta-li-tät
++Phänomen = Phä-no-men
++Philosophisch = Fi-lo-so-fisch
++Präzision = Prä-tsi-sion
++Priorität = Pri-o-ri-tät
++Prozentual = Pro-zen-tu-al
++Qualität = Kwa-li-tät
++Quantität = Kwan-ti-tät
++Realisieren = Re-a-li-sie-ren
++Recherchieren = Re-cher-chie-ren
++Resonanz = Re-so-nanz
++Strategie = Schtra-te-gie
++Systematisch = Süs-te-ma-tisch
++Theoretisch = Te-o-re-tisch
++Universell = U-ni-ver-sell
++Variabel = Va-ri-a-bel
++2D = zwei D
++3D = drei D
++4K = vier K
++8K = acht K
++5G = fünf G
++2FA = zwei Eff A
++24/7 = vierundzwanzig sieben
++24h = vierundzwanzig Stunden
++km/h = Kilometer pro Stunde
++m² = Quadratmeter
++m³ = Kubikmeter
++°C = Grad Celsius
++°F = Grad Fahrenheit
++1/2 = ein halb
++1/3 = ein Drittel
++1/4 = ein Viertel
++1/10 = ein Zehntel
++Coach = Koutsch
++Coaching = Koutsching
++Trainer = Trainer
++Beamer = Biehmer
++Handy = Händi
++Oldtimer = Olt-timer
++Showmaster = Schoh-mäster
++Public Viewing = Pablik Wjuing
++Homeoffice = Hohm-offiss
++Jobcenter = Dschobb-Center
++Manager = Mänidscher
++Controlling = Kontrolling
++Controller = Kontroller
++Businessplan = Bisnessplän
++Shopping = Schopping
++Shoppen = Schoppen
++Shoppingcenter = Schopping-Center
++Outlet = Autlet
++Secondhand = Sekond-Händ
++Events = Iwents
++Location = Lohkeischen
++Catering = Kätering
++Internet = Internet
++Account = Äkkaunt
++User = Juser
++Username = Jusernäim
++Password = Pässwörd
++Tablet = Täblet
++Laptop = Läptop
++Notebook = Nohdbuk
++Cloud = Klaud
++Posting = Pohsting
++Story = Stohri
++Trendy = Trändi
++Layout = Läiaut
++Outfit = Autfit
++Dresscode = Dress-kohd
++Make-up = Mäik-app
++Styling = Steiling
++Stylist = Steilist
++Beauty = Bjuti
++Wellness = Wällness
++Fitness = Fitness
++Bodybuilding = Bodibilding
++Workout = Wörkaut
++Jogging = Dschogging
++Walking = Woking
++Meetingpoint = Miitingpoint
++Ticket = Tikket
++Check-in = Tschek-in
++Check-out = Tschek-aut
++Timing = Teiming
++Teamwork = Tiemwörk
++Brainstorming = Breinstorming
++Callcenter = Koll-Senter
++Hotline = Hot-lain
++Servicepoint = Sörwisspoint
++Best Practice = Best Präk-tiss
++# Weitere englische Begriffe
++Artificial Intelligence = Ar-ti-fi-schell In-tel-li-dschens
++Awareness = Ä-wär-ness
++Background = Bäck-graund
++Benchmark = Bänsch-mark
++Cloud Computing = Klaud Kom-pju-ting
++Community = Ko-mju-ni-ti
++Conference = Kon-fe-rens
++Customer Experience = Kas-to-mer Eks-pi-ri-ens
++Development = Di-wel-op-ment
++Digital = Di-dschi-täl
++Efficiency = I-fi-schen-si
++Experience = Eks-pi-ri-ens
++Innovation = In-no-wei-schen
++Knowledge = Nol-idsch
++Leadership = Lie-der-schip
++Learning = Lör-ning
++Networking = Nett-wör-king
++Research = Ri-sörtsch
++Solution = So-lu-schen
++Strategy = Strä-te-dschi
++Technology = Tek-nol-o-dschi
++Transformation = Träns-for-mei-schen
++Virtual = Wör-tschu-ell
++Vision = Wi-schen
++# Wissenschaft und Maßeinheiten
++Hz = Hertz
++kHz = Kilohertz
++MHz = Megahertz
++GHz = Gigahertz
++TB = Terabyte
++GB = Gigabyte
++MB = Megabyte
++KB = Kilobyte
++W = Watt
++kW = Kilowatt
++MW = Megawatt
++V = Volt
++A = Ampere
++mA = Milliampere
++kPa = Kilopascal
++bar = Bar
++PS = Pferdestärken
++ha = Hektar
++km² = Quadratkilometer
++m/s = Meter pro Sekunde
++‰ = Promille
++≈ = ungefähr gleich
++≠ = ungleich
++≤ = kleiner oder gleich
++≥ = größer oder gleich
++# Datums- und Zeitangaben
++Januar = Januar
++Februar = Februar
++März = März
++April = April
++Mai = Mai
++Juni = Juni
++Juli = Juli
++August = August
++September = September
++Oktober = Oktober
++November = November
++Dezember = Dezember
++Mo. = Montag
++Di. = Dienstag
++Mi. = Mittwoch
++Do. = Donnerstag
++Sa. = Samstag
++vorm. = vormittags
++nachm. = nachmittags
+diff --git a/pdf2mp3.py b/pdf2mp3.py
+index 58022c9..92149fd 100644
+--- a/pdf2mp3.py
++++ b/pdf2mp3.py
+@@ -29,7 +29,9 @@ Hinweis: Funktioniert nur bei PDFs mit echtem Text. Bei eingescannten PDFs
+ (nur Bilder) kommt kein Text heraus; dafuer vorher OCR machen (z. B. ocrmypdf).
+ """
+ import argparse
++import getpass
+ import json
++import math
+ import os
+ import posixpath
+ import re
+@@ -865,20 +867,323 @@ def make_chunks(text: str):
+ #   gtts:de                     Google Translate TTS (online)
+ #   coqui:tts_models/de/thorsten/vits   Coqui (offline, schwer)
+ #   hf:facebook/mms-tts-deu             Hugging Face (offline, schwer)
++#   pocket:german/jane                  Kyutai Pocket TTS (offline, CPU; Sprachmodell/Stimme)
+ # Die Umgebung dafuer richtet das Installationsskript unter /opt/tts ein (TTS_ROOT).
+ ENGINES = {
+     "piper": ("Piper", False), "edge": ("Edge", True), "azure": ("Azure", True),
+     "gtts": ("Google", True), "coqui": ("Coqui", False), "hf": ("Hugging Face", False),
++    "pocket": ("Pocket TTS", False),
+ }
+ DEFAULT_EDGE = ["de-DE-KatjaNeural", "de-DE-ConradNeural", "de-DE-AmalaNeural", "de-DE-KillianNeural",
+                 "de-AT-IngridNeural", "de-AT-JonasNeural", "de-CH-LeniNeural", "de-CH-JanNeural",
+                 "en-US-JennyNeural", "en-US-GuyNeural", "en-GB-SoniaNeural"]
+ 
++# Stimmen der Kyutai-Demoseite (kyutai.org/tts). Die Stimme ist eine Klangvorlage: das gewaehlte
++# Sprachmodell (z. B. "german") spricht den Text, die Stimme gibt nur den Klang vor. Wie gut eine
++# Stimme in einer Sprache klingt, ist Hoersache. Lizenz je Stimme: siehe THIRD_PARTY.md.
++POCKET_VOICES = ["jane", "alba", "bill_boerst", "caro_davy", "peter_yearsley", "stuart_bell", "anna",
++                 "azelma", "charles", "eponine", "eve", "fantine", "george", "mary", "michael", "paul",
++                 "vera", "jean", "daan", "estelle", "giovanni", "juergen", "lola", "rafael"]
++POCKET_NONCOMMERCIAL = {"jean"}   # EARS-Datensatz, CC BY-NC: nur nicht-kommerziell
++POCKET_DEFAULT_LANGS = ["german"]
++
+ 
+ def tts_root() -> Path:
+     return Path(os.environ.get("TTS_ROOT", "/opt/tts"))
+ 
+ 
++def pocket_ready(root: Path = None) -> bool:
++    """Pocket TTS ist nur nutzbar, wenn seine Umgebung wirklich vollstaendig ist (torch und pocket_tts
++    installiert) - eine halb fertige Installation darf keine Stimmen anbieten."""
++    root = root or tts_root()
++    if not (root / "venv-pocket" / "bin" / "python").exists():
++        return False
++    return any((d / "torch").is_dir() and (d / "pocket_tts").is_dir()
++               for d in (root / "venv-pocket" / "lib").glob("python3*/site-packages"))
++
++
++# ---------------------------------------------------------------------------
++#  Zahlen, Jahreszahlen, Daten, Uhrzeiten, Euro, Prozent -> ausgeschriebene deutsche Woerter
++#  (fuer Stimmen, die Ziffern nicht selbst lesen koennen, z. B. Pocket TTS)
++# ---------------------------------------------------------------------------
++_DE_ONES = ["null", "eins", "zwei", "drei", "vier", "fünf", "sechs", "sieben", "acht", "neun", "zehn", "elf",
++            "zwölf", "dreizehn", "vierzehn", "fünfzehn", "sechzehn", "siebzehn", "achtzehn", "neunzehn"]
++_DE_TENS = {2: "zwanzig", 3: "dreißig", 4: "vierzig", 5: "fünfzig", 6: "sechzig", 7: "siebzig", 8: "achtzig",
++            9: "neunzig"}
++_DE_MONTHS = ["Januar", "Februar", "März", "April", "Mai", "Juni", "Juli", "August", "September", "Oktober",
++              "November", "Dezember"]
++_DE_UNITS = {"km": "Kilometer", "kg": "Kilogramm", "cm": "Zentimeter", "mm": "Millimeter"}
++
++
++def _de_below_100(n: int, compound: bool = False) -> str:
++    """0-99; compound=True: "ein" statt "eins" (einhundert, einundzwanzig)."""
++    if n < 20:
++        return "ein" if (n == 1 and compound) else _DE_ONES[n]
++    t, o = divmod(n, 10)
++    if o == 0:
++        return _DE_TENS[t]
++    return ("ein" if o == 1 else _DE_ONES[o]) + "und" + _DE_TENS[t]
++
++
++def _de_below_1000(n: int, compound: bool = False) -> str:
++    h, r = divmod(n, 100)
++    out = (("ein" if h == 1 else _DE_ONES[h]) + "hundert") if h else ""
++    return out + (_de_below_100(r, compound) if r else "")
++
++
++def number_to_german(n: int) -> str:
++    """Ganze Zahl als deutsches Wort ("1989" -> "eintausendneunhundertneunundachtzig")."""
++    if n == 0:
++        return "null"
++    if n < 0:
++        return "minus " + number_to_german(-n)
++    if n >= 10 ** 12:
++        return " ".join(_DE_ONES[int(c)] for c in str(n))      # zu gross: Ziffer fuer Ziffer
++    parts = []
++    mrd, mio, rest = n // 10 ** 9, (n // 10 ** 6) % 1000, n % 10 ** 6
++    if mrd:
++        parts.append("eine Milliarde" if mrd == 1 else _de_below_1000(mrd, True) + " Milliarden")
++    if mio:
++        parts.append("eine Million" if mio == 1 else _de_below_1000(mio, True) + " Millionen")
++    th, low = divmod(rest, 1000)
++    word = ""
++    if th:
++        word += ("ein" if th == 1 else _de_below_1000(th, True)) + "tausend"
++    if low:
++        word += _de_below_1000(low)
++    if word:
++        parts.append(word)
++    return " ".join(parts)
++
++
++def year_to_german(y: int) -> str:
++    """Jahreszahl wie gesprochen: 1989 -> neunzehnhundertneunundachtzig, 2024 -> zweitausendvierundzwanzig."""
++    if 1100 <= y <= 1999:
++        h, r = divmod(y, 100)
++        return _de_below_100(h) + "hundert" + (_de_below_100(r, True) if r else "")
++    return number_to_german(y)
++
++
++def _de_ordinal(n: int, dative: bool) -> str:
++    irregular = {1: "erst", 2: "zweit", 3: "dritt", 7: "siebt", 8: "acht"}
++    stem = irregular.get(n) or (number_to_german(n) + ("t" if n < 20 else "st"))
++    return stem + ("en" if dative else "e")
++
++
++_DATIVE_BEFORE = re.compile(r"(?:\b(?:am|vom|zum|im|bis|ab|seit|dem|den|vor|nach|zur|beim|um)\s+)$", re.I)
++# Vierstellige Zahlen von 1100 bis 1999 werden im Zweifel als Jahr gelesen (neunzehnhundert...), ausser sie
++# stehen erkennbar fuer eine Menge: "etwa 1500 Menschen", "1500 Euro", "1200 Seiten".
++_NOT_YEAR_BEFORE = re.compile(r"(?:\b(?:etwa|rund|circa|ca|über|knapp|fast|insgesamt|genau|nur|mehr als|weniger als"
++                              r"|bis zu|zirka|gut|ungefähr|beinahe)\.?\s+)$", re.I)
++_NOT_YEAR_AFTER = re.compile(r"\s?(?:Euro|€|%|Prozent|Dollar|\$|Franken|Pfund|Mark|kg|km|m\b|cm|mm|Meter|Kilo|Gramm|"
++                             r"Tonnen|Liter|Hektar|Watt|Volt|Seiten|Stück|Zeichen|Wörter|Worte|Personen|Menschen|"
++                             r"Fälle|Einwohner|Mitarbeiter|Teilnehmer|Besucher|Zuschauer|Soldaten|Opfer|Schritte|"
++                             r"Tage|Stunden|Minuten|Sekunden|Jahre|Jahren|Mal\b|mal\b)", re.I)
++
++
++def normalize_de(text: str) -> str:
++    """Ziffern in gesprochene deutsche Woerter umwandeln. Reine Textumformung, keine Netzverbindung.
++    Bewusst vorsichtig: Was nicht sicher erkannt wird, bleibt unveraendert."""
++    # 1) Datum 15.03.2024
++    def _date(m):
++        d, mo, y = int(m.group(1)), int(m.group(2)), int(m.group(3))
++        if not (1 <= d <= 31 and 1 <= mo <= 12):
++            return m.group(0)
++        dative = bool(_DATIVE_BEFORE.search(m.string[max(0, m.start() - 12):m.start()]))
++        return f"{_de_ordinal(d, dative)} {_DE_MONTHS[mo - 1]} {year_to_german(y)}"
++    text = re.sub(r"(?<![\d.])(\d{1,2})\.(\d{1,2})\.(\d{4})(?!\d)", _date, text)
++    # 2) Uhrzeit 14:30
++    def _time(m):
++        h, mi = int(m.group(1)), int(m.group(2))
++        if h > 24 or mi > 59:
++            return m.group(0)
++        return f"{number_to_german(h)} Uhr" + (f" {number_to_german(mi)}" if mi else "")
++    text = re.sub(r"(?<![\d:])(\d{1,2}):(\d{2})(?![\d:])(?:\s?Uhr)?", _time, text)
++    # 3) Tausenderpunkte: 1.234.567 -> 1234567
++    text = re.sub(r"(?<![\d.,])\d{1,3}(?:\.\d{3})+(?![\d])", lambda m: m.group(0).replace(".", ""), text)
++    # 4) Euro, Prozent, Einheiten, Dezimalzahlen
++    def _euro(m):
++        eur = int(m.group(1))
++        cents = m.group(2)
++        out = number_to_german(eur) + " Euro"
++        if cents and int(cents):
++            out += " " + number_to_german(int(cents.ljust(2, "0")[:2]))
++        return out
++    text = re.sub(r"(?<![\w.,])(\d+)(?:,(\d{1,2}))?\s?(?:€|EUR\b)", _euro, text)
++    text = re.sub(r"(?<![\w.,])(\d+)(?:,(\d+))?\s?(?:%|Prozent\b)",
++                  lambda m: _dec(m) + " Prozent", text)
++    text = re.sub(r"(?<![\w.,])(\d+)(?:,(\d+))?\s?(km|kg|cm|mm)\b",
++                  lambda m: _dec(m) + " " + _DE_UNITS[m.group(3)], text)
++    text = re.sub(r"(?<![\w.,])(\d+)(?:,(\d+))?\s?°\s?C\b", lambda m: _dec(m) + " Grad Celsius", text)
++    text = re.sub(r"(?<![\w.,])(\d+),(\d+)(?![\w])", lambda m: _dec(m), text)
++    # 5) uebrige ganze Zahlen (Jahreszahlen nur im Jahreskontext)
++    def _int(m):
++        n = int(m.group(0))
++        if 1100 <= n <= 1999 and not _NOT_YEAR_BEFORE.search(m.string[max(0, m.start() - 16):m.start()]) \
++                and not _NOT_YEAR_AFTER.match(m.string[m.end():m.end() + 16]):
++            return year_to_german(n)
++        return number_to_german(n)
++    text = re.sub(r"(?<![\w.,])\d+(?![\wäöüÄÖÜß])", _int, text)
++    return text
++
++
++def _dec(m) -> str:
++    """Treffer (ganzer Teil, Nachkommastellen) -> "drei Komma eins vier"."""
++    out = number_to_german(int(m.group(1)))
++    if m.group(2):
++        out += " Komma " + " ".join(_DE_ONES[int(c)] for c in m.group(2))
++    return out
++
++
++# ---------------------------------------------------------------------------
++#  Aussprache-Woerterbuch: "Schreibweise = so sprechen" (ersetzt Text vor der Sprachausgabe, fuer alle Stimmen)
++# ---------------------------------------------------------------------------
++# Eingebaute Abkuerzungen, nur fuer deutsche Stimmen; Eintraege des Benutzers haben Vorrang
++GERMAN_ABBREVIATIONS = {
++    "z. B.": "zum Beispiel", "z.B.": "zum Beispiel", "d. h.": "das heißt", "d.h.": "das heißt",
++    "u. a.": "unter anderem", "u.a.": "unter anderem", "usw.": "und so weiter.", "etc.": "et cetera.",
++    "bzw.": "beziehungsweise", "ca.": "circa", "evtl.": "eventuell", "ggf.": "gegebenenfalls",
++    "inkl.": "inklusive", "vgl.": "vergleiche", "Nr.": "Nummer", "Dr.": "Doktor", "Prof.": "Professor",
++    "Hrsg.": "Herausgeber", "Jh.": "Jahrhundert", "Mio.": "Millionen", "Mrd.": "Milliarden",
++}
++_WORD = r"\wäöüÄÖÜß"
++
++
++_LANG_TOKENS = {
++    "de": "de", "deu": "de", "ger": "de", "german": "de", "en": "en", "eng": "en", "english": "en",
++    "fr": "fr", "fra": "fr", "fre": "fr", "french": "fr", "es": "es", "spa": "es", "spanish": "es",
++    "ru": "ru", "rus": "ru", "russian": "ru", "ar": "ar", "ara": "ar", "arabic": "ar",
++    "zh": "zh", "cmn": "zh", "chinese": "zh", "pt": "pt", "por": "pt", "portuguese": "pt",
++    "it": "it", "ita": "it", "italian": "it", "nl": "nl", "nld": "nl", "dutch": "nl",
++}
++LEXIKA_DIR = Path(__file__).resolve().parent / "lexika"     # mitgelieferte Standardbibliotheken: <sprache>.txt
++
++
++def voice_language(voice_id: str) -> str:
++    """Sprachcode der Stimme (de, en, fr, es, ru, ar, zh, pt, it, nl) nach ihrem Namen geraten, sonst ''."""
++    if not voice_id:
++        return ""
++    for tok in re.split(r"[/:_.\-\s]+", split_voice(voice_id)[1].lower()):
++        if tok in _LANG_TOKENS:
++            return _LANG_TOKENS[tok]
++    return ""
++
++
++def voice_is_german(voice_id: str) -> bool:
++    return voice_language(voice_id) == "de"
++
++
++_LIB_CACHE = {}
++
++
++def default_library(lang: str) -> list:
++    """Mitgelieferte Standardbibliothek fuer eine Sprache (lexika/<sprache>.txt); leer, wenn es keine gibt."""
++    if lang not in _LIB_CACHE:
++        try:
++            _LIB_CACHE[lang] = parse_lexicon((LEXIKA_DIR / f"{lang}.txt").read_text(encoding="utf-8")) if lang else []
++        except OSError:
++            _LIB_CACHE[lang] = []
++    return _LIB_CACHE[lang]
++
++
++def parse_lexicon(text: str) -> list:
++    """Zeilen 'Schreibweise = Aussprache'; Zeilen mit # sind Kommentare; leere Aussprache = Text entfernen."""
++    out = []
++    for raw in (text or "").splitlines():
++        line = raw.strip()
++        if not line or line.startswith("#") or "=" not in line:
++            continue
++        left, _, right = line.partition("=")
++        left, right = left.strip(), right.strip()
++        if left:
++            out.append((left, right))
++    return out
++
++
++def lexicon_replacer(entries):
++    """Liefert eine Funktion text -> text. Ganze Woerter, Gross-/Kleinschreibung wird beachtet, laengste zuerst."""
++    table = dict(entries)
++    if not table:
++        return lambda text: text
++    keys = sorted(table, key=len, reverse=True)
++    rx = re.compile(r"(?<![" + _WORD + r"])(?:" + "|".join(re.escape(k) for k in keys) + r")(?![" + _WORD + r"])")
++    return lambda text: rx.sub(lambda m: table[m.group(0)], text)
++
++
++# ---------------------------------------------------------------------------
++#  "Nicht vorlesen": wiederkehrende Texte (Stempel, Kopf- und Fusszeilen ...) vor der Verarbeitung entfernen
++# ---------------------------------------------------------------------------
++SKIP_MAX_ENTRIES = 500
++SKIP_MAX_LEN = 200
++
++
++def parse_skiplist(text: str) -> list:
++    """Ein Eintrag je Zeile; Zeilen mit # am Anfang sind Kommentare. Zu kurze Eintraege (unter 3 echten Zeichen)
++    werden ignoriert, damit nicht aus Versehen halbe Woerter oder der ganze Text verschwinden."""
++    out = []
++    for raw in (text or "").splitlines():
++        line = raw.strip()
++        if not line or line.startswith("#"):
++            continue
++        line = re.sub(r"\s+", " ", line)[:SKIP_MAX_LEN]
++        if len(re.sub(r"[*#\s]", "", line)) >= 3:
++            out.append(line)
++        if len(out) >= SKIP_MAX_ENTRIES:
++            break
++    return out
++
++
++def _skip_regex(entry: str):
++    """Text -> Muster. Leerzeichen = beliebiger Zwischenraum (auch Zeilenumbruch), # = Ziffern, * = beliebiger Text
++    innerhalb der Zeile, Gross-/Kleinschreibung egal, ganze Woerter."""
++    pat = "".join(r"\s+" if ch == " " else r"[^\n]*?" if ch == "*" else r"\d+" if ch == "#" else re.escape(ch)
++                  for ch in entry)
++    if entry.endswith("*"):
++        pat = pat[:-len(r"[^\n]*?")] + r"[^\n]*"       # ein * am Ende nimmt den Rest der Zeile mit
++    if entry[0].isalnum() or entry[0] == "#":
++        pat = r"(?<!\w)" + pat
++    if entry[-1].isalnum() or entry[-1] == "#":
++        pat += r"(?!\w)"
++    return re.compile(pat, re.I)
++
++
++def strip_unwanted(text: str, entries) -> str:
++    """Entfernt alle Fundstellen der Eintraege aus dem Text (der Rest bleibt unveraendert)."""
++    entries = list(entries or [])
++    if not entries:
++        return text
++    for e in entries:
++        text = _skip_regex(e).sub(" ", text)
++    text = re.sub(r"[ \t]{2,}", " ", text)
++    return re.sub(r"[ \t]*\n[ \t]*", "\n", text)
++
++
++# Herkunft und Lizenz der Pocket-Stimmen (Angaben teils aus Drittquellen, ohne Gewaehr - siehe THIRD_PARTY.md)
++_POCKET_LICENSES = {
++    **{v: ("VCTK", "CC BY 4.0, Namensnennung erforderlich") for v in (
++        "jane", "anna", "azelma", "charles", "eponine", "eve", "fantine", "george", "mary", "michael", "paul", "vera")},
++    **{v: ("voice-zero", "CC0") for v in ("bill_boerst", "caro_davy", "peter_yearsley", "stuart_bell")},
++    "jean": ("EARS", "CC BY-NC 4.0, NUR nicht-kommerzielle Nutzung"),
++    **{v: ("Common Voice/Unmute", "CC0") for v in ("estelle", "giovanni", "lola", "rafael")},
++}
++_PRIVATE_NOTICE = ("Nur fuer den privaten Gebrauch gedacht: Rechte am Buchtext und Lizenz der Stimme "
++                   "vor einer Veroeffentlichung oder gewerblichen Nutzung pruefen.")
++
++
++def voice_credit(voice_id: str) -> str:
++    """Kurzer Text fuer die Metadaten (Kommentar): wer spricht, Herkunft/Lizenz der Stimme, Nutzungshinweis."""
++    if not voice_id:
++        return _PRIVATE_NOTICE
++    backend, rest = split_voice(voice_id)
++    if backend == "pocket":
++        voice = rest.partition("/")[2]
++        src = _POCKET_LICENSES.get(voice)
++        name = voice.replace("_", " ").title()
++        lic = f"Quelle {src[0]}, {src[1]}" if src else "Lizenz dieser Stimme nicht geklaert"
++        return f"Stimme {name} (Pocket TTS von Kyutai; {lic}). " + _PRIVATE_NOTICE
++    return _PRIVATE_NOTICE
++
++
+ def split_voice(voice_id: str):
+     """"edge:de-DE-KatjaNeural" -> ("edge", "de-DE-KatjaNeural"); Piper -> ("piper", id)."""
+     head, sep, rest = voice_id.partition(":")
+@@ -946,6 +1251,10 @@ def backend_voices() -> dict:
+     if (venv / "bin" / "python").exists():
+         for n in read_conf_array("GTTS_LANGS", root) or ["de", "en"]:
+             out["gtts:" + n] = n
++    if pocket_ready(root):
++        for lang in read_conf_array("POCKET_LANGS", root) or POCKET_DEFAULT_LANGS:
++            for v in POCKET_VOICES:
++                out[f"pocket:{lang}/{v}"] = f"{v.replace('_', ' ').title()} ({lang})"
+     if (mlvenv / "bin" / "python").exists():
+         for n in read_conf_array("COQUI_MODELS", root):
+             out["coqui:" + n] = n
+@@ -1139,6 +1448,36 @@ for line in sys.stdin:
+ '''
+ 
+ 
++def _hf_cache_miss(t: str) -> bool:
++    """Meldet das Hugging-Face-Paket, dass etwas nicht im lokalen Speicher liegt (und nicht geladen werden darf)?"""
++    low = t.lower()
++    return ("local cache" in low or "localentrynotfound" in low or "hf_hub_offline" in low
++            or "outgoing traffic has been disabled" in low or "offline mode" in low)
++
++
++def _worker_death_message(returncode, tail: str) -> str:
++    """Erklaert, warum der Sprachmodell-Prozess endete - nicht jeder Abbruch ist Speichermangel."""
++    t = (tail or "").strip()
++    if "ModuleNotFoundError" in t or "No module named" in t:
++        m = re.search(r"No module named '([^']+)'", t)
++        return ("Im Sprachmodell-Prozess fehlt ein Python-Modul" + (f" ({m.group(1)})" if m else "")
++                + ". Die Umgebung ist unvollstaendig: das Installationsskript mit der passenden Option "
++                  "(z. B. --with-pocket) erneut ausfuehren. Technische Meldung: " + t)
++    if _hf_cache_miss(t):
++        return ("Die Stimme oder das Sprachmodell ist nicht im lokalen Speicher, und Nachladen aus dem Internet ist hier "
++                "nicht möglich. Das Installationsskript mit --with-pocket erneut ausführen (lädt alle Stimmen vorab). "
++                "Technische Meldung: " + t)
++    if "PermissionError" in t or "Permission denied" in t:
++        m = re.search(r"Permission denied: '([^']+)'", t)
++        d = re.sub(r"(/voices/pocket)(/.*)?$", r"\1", m.group(1)) if m else "/opt/tts/voices/pocket"
++        return (f"Keine Schreibrechte im Stimmen-Ordner {d}: der Dienstbenutzer darf dort nicht schreiben. "
++                f"Reparatur: sudo chown -R {getpass.getuser()}: {d}   (oder das Installationsskript erneut ausführen). "
++                "Technische Meldung: " + t)
++    if returncode in (-9, 137) or not t:
++        return "Das Sprachmodell wurde unerwartet beendet (zu wenig Arbeitsspeicher?): " + t
++    return "Das Sprachmodell wurde unerwartet beendet: " + t
++
++
+ class _MlEngine:
+     def __init__(self, backend: str, model: str):
+         import select  # noqa: F401  (nur unter Linux/macOS noetig)
+@@ -1167,16 +1506,20 @@ class _MlEngine:
+         import select
+         r, _, _ = select.select([self.p.stdout], [], [], timeout)
+         line = self.p.stdout.readline().strip() if r else ""
++        if not line and r:   # Ende des Datenstroms: der Prozess beendet sich gerade, kurz abwarten
++            try:
++                self.p.wait(timeout=5)
++            except subprocess.TimeoutExpired:
++                pass
+         if not line and self.p.poll() is not None:
+-            raise RuntimeError("Das Sprachmodell wurde unerwartet beendet (zu wenig Arbeitsspeicher?): "
+-                               + self._tail())
++            raise RuntimeError(_worker_death_message(self.p.returncode, self._tail()))
+         if not line:
+             raise RuntimeError("Zeitueberschreitung beim Sprechen.")
+         return line
+ 
+-    def speak(self, text: str, wav: Path):
++    def speak(self, text: str, wav: Path, extra: dict = None):
+         raw = wav.with_suffix(".raw.wav")
+-        self.p.stdin.write(json.dumps({"text": text, "out": str(raw)}) + "\n")
++        self.p.stdin.write(json.dumps({"text": text, "out": str(raw), **(extra or {})}) + "\n")
+         self.p.stdin.flush()
+         ans = self._readline(900)
+         if ans != "OK":
+@@ -1194,6 +1537,171 @@ class _MlEngine:
+             self.p.kill()
+         self.errlog.close()
+ 
++# Hilfsprogramm fuer Pocket TTS (eigene Umgebung venv-pocket): laedt das Sprachmodell und die Stimme
++# einmal und spricht dann viele Abschnitte. Gleiches Protokoll wie _ML_WORKER.
++_POCKET_WORKER = r"""
++import os, sys, json, wave
++real_out = sys.stdout
++sys.stdout = sys.stderr          # Bibliotheken duerfen nicht in den Protokollkanal schreiben
++lang, voice = sys.argv[1], sys.argv[2]
++threads = 0
++try:
++    import torch
++    n = int(os.environ.get("POCKET_THREADS", "0") or 0)
++    if n > 0:
++        torch.set_num_threads(n)           # Rechenkerne begrenzen (Standard: so viele wie Kerne da sind)
++    threads = torch.get_num_threads()
++except Exception:
++    pass
++import numpy as np
++from pocket_tts import TTSModel
++model = TTSModel.load_model(language=lang)
++state = model.get_state_for_audio_prompt(voice)
++base_temp = getattr(model, "temp", None)
++def speak(text, out, tf=1.0):
++    if base_temp is not None:
++        model.temp = base_temp * tf       # niedrigere Temperatur = ruhigeres, weniger zufaelliges Sprechen
++    audio = model.generate_audio(state, text)
++    a = np.clip(np.asarray(audio.numpy(), dtype="float32").reshape(-1), -1.0, 1.0)
++    pcm = (a * 32767.0).astype("<i2")          # 16 Bit mono, nur mit Python-Standardbibliothek + numpy
++    with wave.open(out, "wb") as w:
++        w.setnchannels(1); w.setsampwidth(2); w.setframerate(int(model.sample_rate))
++        w.writeframes(pcm.tobytes())
++real_out.write("READY %d\n" % threads); real_out.flush()
++for line in sys.stdin:
++    try:
++        req = json.loads(line)
++        speak(req["text"], req["out"], float(req.get("tf", 1.0)))
++        real_out.write("OK\n")
++    except Exception as e:
++        real_out.write("ERR " + str(e).replace("\n", " ")[:300] + "\n")
++    real_out.flush()
++"""
++
++
++# Qualitaetspruefung: Pocket TTS verhaspelt sich gelegentlich (Wiederholungen, Kauderwelsch, abgebrochene Saetze).
++# Das zeigt sich meist an einer Sprechdauer, die nicht zum Text passt. Dann wird der Abschnitt mit ruhigerer
++# Einstellung neu gesprochen. Die Grenzwerte sind Schaetzungen und noch nicht an echten Aufnahmen geeicht.
++POCKET_CHARS_PER_SECOND = 15.0
++POCKET_RATIO_OK = (0.35, 2.2)          # erlaubtes Verhaeltnis tatsaechliche / erwartete Dauer
++POCKET_TRY_FACTORS = (1.0, 0.7, 0.5)   # Temperatur-Faktoren der Versuche (1.0 = Voreinstellung des Modells)
++POCKET_QC_MIN_CHARS = 12               # kuerzere Texte sind zu ungenau zum Pruefen
++
++
++def _dur(sec: float) -> str:
++    """Sekunden als '3 h 12 min', '4 min 05 s' oder '37 s'."""
++    sec = int(round(sec))
++    if sec >= 3600:
++        return f"{sec // 3600} h {sec % 3600 // 60:02d} min"
++    if sec >= 60:
++        return f"{sec // 60} min {sec % 60:02d} s"
++    return f"{sec} s"
++
++
++def speech_ratio(text: str, seconds: float) -> float:
++    """Verhaeltnis von echter zu erwarteter Sprechdauer (Zeichen / Zeichen pro Sekunde)."""
++    n = len(re.sub(r"\s+", " ", text).strip())
++    return seconds / max(n / POCKET_CHARS_PER_SECOND, 0.5)
++
++
++class _PocketEngine(_MlEngine):
++    """Kyutai Pocket TTS lokal (CPU). Teilt sich speak/close/Fehlerbehandlung mit _MlEngine."""
++
++    def __init__(self, lang: str, voice: str):
++        import select  # noqa: F401  (nur unter Linux/macOS noetig)
++        root = tts_root()
++        py = root / "venv-pocket" / "bin" / "python"
++        if not pocket_ready(root):
++            raise RuntimeError("Pocket TTS ist nicht (vollstaendig) installiert: Installationsskript mit "
++                               "--with-pocket erneut ausfuehren.")
++        cache = root / "voices" / "pocket"
++        self.lang = lang
++        self.threads = 0           # vom Modell tatsaechlich benutzte Rechen-Threads (0 = unbekannt)
++        self.stat_compute = self.stat_audio = 0.0   # Messwerte: Rechenzeit / erzeugte Hoerbuchlaenge in Sekunden
++        self.stat_words = 0
++        self.qc_retried = 0        # wie oft ein Abschnitt neu gesprochen wurde
++        self.quality_notes = []    # Abschnitte, die auch nach allen Versuchen auffaellig blieben
++        self.errlog = None
++        self.p = None
++        # Datenschutz und Rechte: Zuerst nur aus dem lokalen Speicher lesen (kein Internet, kein Schreiben noetig).
++        # Nur wenn etwas fehlt UND der Speicherordner beschreibbar ist, wird einmal online nachgeladen.
++        last = None
++        for offline in (True, False):
++            if not offline and not (cache.exists() and os.access(cache, os.W_OK)):
++                break
++            env = {**os.environ, "HF_HOME": str(cache), "HF_HUB_DISABLE_TELEMETRY": "1", "PYTHONUNBUFFERED": "1"}
++            th = os.environ.get("PDF2MP3_POCKET_THREADS", "").strip()
++            if th.isdigit() and int(th) > 0:             # z. B. 3: auf einem Pi 4 einen Kern fuers System frei lassen
++                env["POCKET_THREADS"] = th
++                env["OMP_NUM_THREADS"] = th
++            if offline:
++                env["HF_HUB_OFFLINE"] = "1"
++            else:
++                env.pop("HF_HUB_OFFLINE", None)
++            self.close()
++            self.errlog = tempfile.TemporaryFile()
++            self.p = subprocess.Popen([str(py), "-c", _POCKET_WORKER, lang, voice], stdin=subprocess.PIPE,
++                                      stdout=subprocess.PIPE, stderr=self.errlog, text=True, env=env)
++            try:
++                first = self._readline(1800)   # Modell laden (und beim ersten Mal herunterladen) darf dauern
++            except RuntimeError as e:
++                first, last = None, str(e)
++            if first and first.split()[0] == "READY":
++                parts = first.split()
++                self.threads = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
++                return
++            last = last or f"Pocket TTS ({lang}/{voice}) konnte nicht geladen werden: {self._tail()}"
++            if not _hf_cache_miss(last):
++                break                           # anderer Fehler: Nachladen wuerde nichts aendern
++        self.close()
++        raise RuntimeError(last)
++
++    def close(self):
++        if self.p is None:
++            return
++        super().close()
++        self.p = None
++
++    def speak(self, text: str, wav):
++        t0 = time.monotonic()
++        try:
++            return self._speak_checked(text, wav)
++        finally:
++            self.stat_compute += time.monotonic() - t0
++            self.stat_words += len(text.split())
++            try:
++                self.stat_audio += _wav_seconds(wav)
++            except Exception:  # noqa: BLE001  (bei einem Fehler gibt es keine Datei)
++                pass
++
++    def _speak_checked(self, text: str, wav):
++        # Pocket TTS liest Ziffern auf Deutsch unzuverlaessig (Kauderwelsch, Wiederholungen): vorher ausschreiben
++        if self.lang.startswith("german"):
++            text = normalize_de(text)
++        n = len(re.sub(r"\s+", " ", text).strip())
++        if n < POCKET_QC_MIN_CHARS or os.environ.get("PDF2MP3_POCKET_QC") == "0":
++            return super().speak(text, wav)
++        tries = []                                  # (Abweichung, Verhaeltnis, Datei)
++        try:
++            for i, tf in enumerate(POCKET_TRY_FACTORS):
++                cand = wav.with_name(f"{wav.stem}.q{i}.wav")
++                super().speak(text, cand, {"tf": tf})
++                ratio = speech_ratio(text, _wav_seconds(cand))
++                tries.append((abs(math.log(max(ratio, 1e-3))), ratio, cand))
++                if POCKET_RATIO_OK[0] <= ratio <= POCKET_RATIO_OK[1]:
++                    break
++                print(f"[Pocket] Abschnitt auffaellig (Dauer x{ratio:.2f} der erwarteten), Versuch {i + 1}: "
++                      f"{text[:50]!r}", file=sys.stderr)
++            best = min(tries, key=lambda t: t[0])
++            os.replace(best[2], wav)
++            if len(tries) > 1:
++                self.qc_retried += 1
++            if not (POCKET_RATIO_OK[0] <= best[1] <= POCKET_RATIO_OK[1]):
++                self.quality_notes.append(text[:40].strip())
++        finally:
++            for t in tries:
++                t[2].unlink(missing_ok=True)
++
+ 
+ def open_voice(voice_id: str, piper_dir=None):
+     """Gibt fuer Piper den Pfad der .onnx-Datei zurueck, sonst ein Engine-Objekt (speak/close)."""
+@@ -1205,6 +1713,9 @@ def open_voice(voice_id: str, piper_dir=None):
+         return path
+     if backend in ("coqui", "hf"):
+         return _MlEngine(backend, name)
++    if backend == "pocket":
++        lang, _, voice = name.partition("/")
++        return _PocketEngine(lang, voice)
+     return _CliEngine(backend, name)
+ 
+ 
+@@ -1334,6 +1845,9 @@ def voice_label(voice_id: str) -> str:
+         name = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", name)
+     elif backend == "gtts":
+         name = rest
++    elif backend == "pocket":
++        lang, _, voice = rest.partition("/")
++        name = f"{voice.replace('_', ' ').title()} {lang}"
+     else:
+         parts = rest.split("/")
+         name = parts[-2].title() if backend == "coqui" and len(parts) >= 4 else parts[-1]
+@@ -1406,7 +1920,7 @@ def bg_concat_list(bg: Path, offset: float, need_seconds: float, listfile: Path)
+     return listfile
+ 
+ 
+-def encode_group(parts, out: Path, tmp: Path, fmt: str, kbps: int, bg=None, bgvol=50,
++def encode_group(parts, out: Path, tmp: Path, fmt: str, kbps: int, bg=None, bgvol=5,
+                  title="", album="", track=None, artist="", comment="", should_cancel=None, bg_offset=0.0,
+                  group_seconds=None):
+     """Teilstuecke zusammenfuegen, ggf. Hintergrundton (Schleife) untermischen und
+@@ -1450,10 +1964,10 @@ def encode_group(parts, out: Path, tmp: Path, fmt: str, kbps: int, bg=None, bgvo
+ 
+ 
+ def render_audio(chunks, model: Path, workdir: Path, outdir: Path, basename: str, *,
+-                 speed=1.0, fmt="mp3", kbps=64, split="none", bg=None, bgvol=50,
++                 speed=1.0, fmt="mp3", kbps=64, split="none", bg=None, bgvol=5,
+                  album="", voice_id="", progress=None, should_cancel=None, subdir_for_multi=False,
+-                 on_file=None, cache=False, resume=None, should_pause=None, before_step=None):
+-    """chunks: Liste (Text, Kapiteltitel). Rueckgabe: (Liste der Ausgabedateien, Hinweistext).
++                 on_file=None, cache=False, resume=None, should_pause=None, before_step=None, lexicon=None):
++    """chunks: Liste (Text, Kapiteltitel). lexicon: Liste (Schreibweise, Aussprache) aus parse_lexicon(). Rueckgabe: (Liste der Ausgabedateien, Hinweistext).
+     progress(stufe, fertig, gesamt) mit stufe "sprechen" oder "codieren".
+ 
+     Bei Aufteilung (Kapitel oder Minuten) wird jeder Teil sofort fertig codiert und gespeichert,
+@@ -1466,11 +1980,23 @@ def render_audio(chunks, model: Path, workdir: Path, outdir: Path, basename: str
+     (workdir muss dann dauerhaft sein). resume={"next", "n", "files", "info"}: ab diesem Abschnitt
+     weitermachen; bereits fertig gesprochene Abschnitte aus workdir werden wiederverwendet."""
+     ext = FORMATS[fmt]["ext"]
++    # Aussprache-Woerterbuch vor allem anderen anwenden (Benutzereintraege schlagen die eingebauten Abkuerzungen)
++    lang = voice_language(voice_id)
++    table = dict(GERMAN_ABBREVIATIONS) if lang == "de" else {}
++    table.update(dict(default_library(lang)))      # mitgelieferte Standardbibliothek der Sprache
++    table.update(dict(lexicon or []))              # eigene Eintraege haben Vorrang
++    if table:
++        replace = lexicon_replacer(table.items())
++        chunks = [(replace(t), c) for t, c in chunks]
++    # Lokale deutsche Stimmen lesen Ziffern unzuverlaessig (Jahreszahlen, Daten, Uhrzeiten ...): vorher ausschreiben.
++    # Pocket macht das selbst in seiner Engine; Online-Stimmen (Edge, Azure, Google) koennen es von sich aus.
++    if lang == "de" and voice_id and split_voice(voice_id)[0] in ("piper", "coqui", "hf"):
++        chunks = [(normalize_de(t), c) for t, c in chunks]
+     total = len(chunks)
+     label = voice_label(voice_id) if voice_id else ""
+     engine = engine_name(voice_id) if voice_id else ""
+     artist = (f"{label} (Piper-Stimme)" if engine == "Piper" else f"{label} (Sprachsynthese)") if label else ""
+-    comment = f"Vorgelesen mit {engine}, Stimme {voice_id}" if voice_id else ""
++    comment = (f"Vorgelesen mit {engine}, Stimme {voice_id}. " + voice_credit(voice_id)) if voice_id else ""
+     book = safe_name(basename, 70)
+     tail = f" - {label}" if label else ""
+     bg_list = [bg] if isinstance(bg, (str, Path)) else list(bg or [])
+@@ -1621,6 +2147,25 @@ def render_audio(chunks, model: Path, workdir: Path, outdir: Path, basename: str
+         emit(g_start, total, title, multi)
+         if progress:
+             progress("codieren", 1, 1)
++    if getattr(model, "stat_audio", 0) > 0 and getattr(model, "stat_words", 0) > 0:
++        comp, aud, words = model.stat_compute, model.stat_audio, model.stat_words
++        rtf = comp / aud
++        thr = getattr(model, "threads", 0)
++        extra = (f"Pocket TTS Messwerte: {words} Wörter in {_dur(comp)} Rechenzeit, {_dur(aud)} Hörbuch, "
++                 f"Echtzeitfaktor {rtf:.2f} (1 Minute Hörbuch braucht {rtf:.1f} Minuten), "
++                 f"1000 Wörter in {comp / words * 1000 / 60:.1f} Minuten, "
++                 f"Rechen-Threads: {thr if thr else 'unbekannt'}.")
++        extra = re.sub(r"(?<=\d)\.(?=\d)", ",", extra)
++        note = f"{note} {extra}".strip()
++    retried = getattr(model, "qc_retried", 0)
++    if retried:
++        extra = f"Pocket TTS: {retried} Abschnitt(e) wurden wegen auffälliger Sprechdauer automatisch neu gesprochen."
++        note = f"{note} {extra}".strip()
++    qn = getattr(model, "quality_notes", None)
++    if qn:
++        extra = (f"Bitte anhören: {len(qn)} Abschnitt(e) blieben auffällig, z. B. „{qn[0]} …“. "
++                 "Diese Stellen bitte im fertigen Hörbuch anhören.")
++        note = f"{note} {extra}".strip()
+     return files + ([state["m3u"]] if state["m3u"] else []), note
+ 
+ 
+@@ -1646,8 +2191,12 @@ def main():
+     ap.add_argument("--password", default="", help="Passwort eines geschuetzten PDFs")
+     ap.add_argument("--background", type=Path, nargs="+",
+                     help="Hintergrundton(e) (mp3/wav/mp4); mehrere werden nacheinander als Schleife untergemischt")
+-    ap.add_argument("--bg-volume", type=int, default=50,
+-                    help="Lautstaerke des Hintergrunds in Prozent (Standard 50)")
++    ap.add_argument("--skip", metavar="DATEI",
++                    help="Liste mit Texten, die nicht vorgelesen werden sollen (ein Eintrag je Zeile, # = Zahl, * = beliebig)")
++    ap.add_argument("--lexicon", metavar="DATEI",
++                    help="Aussprache-Woerterbuch (Zeilen 'Schreibweise = Aussprache') fuer diesen Lauf")
++    ap.add_argument("--bg-volume", type=int, default=5,
++                    help="Lautstaerke des Hintergrunds in Prozent (Standard 5: ganz leise im Hintergrund)")
+     args = ap.parse_args()
+ 
+     for tool in ("pdftotext", "pdfinfo", "ffmpeg"):
+@@ -1702,6 +2251,8 @@ def main():
+             else:
+                 note = check_document(pdf, doc_ext)
+             raw = read_document(pdf, doc_ext, args.pages)
++            if args.skip:
++                raw = strip_unwanted(raw, parse_skiplist(Path(args.skip).read_text(encoding="utf-8")))
+             text = clean_text(mark_headings(raw) if split == "chapters" else raw)
+         except PdfProblem as e:
+             sys.exit(f"Fehler: {e}")
+@@ -1726,7 +2277,8 @@ def main():
+         files, note = render_audio(
+             chunks, model, tmp, out.parent, out.stem, speed=args.speed, fmt=args.format,
+             kbps=args.bitrate, split=split, bg=args.background, bgvol=args.bg_volume,
+-            album=out.stem, voice_id=args.voice, progress=progress, subdir_for_multi=True)
++            album=out.stem, voice_id=args.voice, progress=progress, subdir_for_multi=True,
++            lexicon=parse_lexicon(Path(args.lexicon).read_text(encoding="utf-8")) if args.lexicon else None)
+     if note:
+         print(note)
+     print("Fertig:" if len(files) == 1 else f"Fertig ({len(files)} Dateien):")
+diff --git a/start-portable.sh b/start-portable.sh
+new file mode 100755
+index 0000000..67b8bb8
+--- /dev/null
++++ b/start-portable.sh
+@@ -0,0 +1,142 @@
++#!/usr/bin/env bash
++# PDF2MP3 Pocket ohne Installationsskript starten - fuer macOS, BSD und Linux ohne apt/systemd.
++# Es wird nichts im System installiert: alles landet in deinem Home-Ordner (Python-Umgebung, Daten, Stimmen).
++#
++# Aufruf:  bash start-portable.sh [--pruefen] [--ohne-stimmen] [--mit-pocket]
++#   --pruefen        nur pruefen, ob Python und die noetigen Programme da sind, dann beenden
++#   --ohne-stimmen   keine Piper-Stimme herunterladen
++#   --mit-pocket     zusaetzlich Pocket TTS einrichten (macOS und Linux; mehrere GB Download)
++# Einstellungen per Umgebungsvariable: PORT (8080), WEB_PASSWORD, PDF2MP3_DATA, PDF2MP3_ENV, TTS_ROOT
++set -eu
++
++HIER="$(cd "$(dirname "$0")" && pwd)"
++ENV_DIR="${PDF2MP3_ENV:-$HOME/pdf2mp3-env}"
++export PDF2MP3_DATA="${PDF2MP3_DATA:-$HOME/pdf2mp3-data}"
++export TTS_ROOT="${TTS_ROOT:-$HOME/pdf2mp3-tts}"
++PORT="${PORT:-8080}"; export PORT
++NUR_PRUEFEN=0; OHNE_STIMMEN=0; MIT_POCKET=0
++for a in "$@"; do
++  case "$a" in
++    --pruefen) NUR_PRUEFEN=1 ;;
++    --ohne-stimmen) OHNE_STIMMEN=1 ;;
++    --mit-pocket) MIT_POCKET=1 ;;
++    -h|--help) sed -n '2,11p' "$0"; exit 0 ;;
++    *) echo "Unbekannte Option: $a  (Hilfe: bash start-portable.sh --help)"; exit 1 ;;
++  esac
++done
++
++say()  { printf '%s\n' "$*"; }
++warn() { printf 'Hinweis: %s\n' "$*" >&2; }
++fail() { printf 'FEHLER: %s\n' "$*" >&2; exit 1; }
++
++OS="$(uname -s)"
++case "$OS" in
++  Darwin)  PKG_REQ="brew install python ffmpeg poppler"
++           PKG_OPT="brew install tesseract tesseract-lang ocrmypdf qpdf pandoc sevenzip   (Calibre: brew install --cask calibre)" ;;
++  FreeBSD) PKG_REQ="pkg install python3 ffmpeg poppler-utils"
++           PKG_OPT="pkg install tesseract ocrmypdf qpdf pandoc 7-zip" ;;
++  OpenBSD) PKG_REQ="pkg_add python ffmpeg poppler-utils"
++           PKG_OPT="pkg_add tesseract qpdf pandoc" ;;
++  NetBSD)  PKG_REQ="pkgin install python312 ffmpeg poppler-utils"
++           PKG_OPT="pkgin install tesseract qpdf pandoc" ;;
++  *)       PKG_REQ="sudo apt install python3 python3-venv ffmpeg poppler-utils   (oder der Paketmanager deiner Distribution)"
++           PKG_OPT="sudo apt install tesseract-ocr tesseract-ocr-deu ocrmypdf qpdf pandoc 7zip" ;;
++esac
++
++# --- 1) Python ---
++PY="${PYTHON:-python3}"
++command -v "$PY" >/dev/null 2>&1 || fail "Python 3 nicht gefunden. Installieren mit:  $PKG_REQ"
++"$PY" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)' \
++  || fail "Python ist zu alt ($("$PY" -V 2>&1)). Gebraucht wird Python 3.9 oder neuer (Pocket TTS: 3.10 oder neuer)."
++say "Python:  $("$PY" -V 2>&1)   System: $OS $(uname -m)"
++"$PY" -c 'import venv' 2>/dev/null || fail "Das Python-Modul 'venv' fehlt (unter Debian/Ubuntu: sudo apt install python3-venv)."
++
++# --- 2) Programme ---
++MISSING=""
++for t in ffmpeg ffprobe pdftotext pdfinfo; do
++  command -v "$t" >/dev/null 2>&1 || MISSING="$MISSING $t"
++done
++if [ -n "$MISSING" ]; then
++  fail "Es fehlen:$MISSING
++Installieren mit:  $PKG_REQ"
++fi
++OPT_MISSING=""
++for t in tesseract ocrmypdf qpdf pandoc ebook-convert; do
++  command -v "$t" >/dev/null 2>&1 || OPT_MISSING="$OPT_MISSING $t"
++done
++say "Programme: ffmpeg, pdftotext, pdfinfo vorhanden."
++if [ -n "$OPT_MISSING" ]; then
++  say "Optional fehlen:$OPT_MISSING   (OCR fuer gescannte Buecher, weitere Dateiformate)"
++  say "Nachinstallieren mit:  $PKG_OPT"
++fi
++[ "$NUR_PRUEFEN" = 1 ] && { say "Pruefung abgeschlossen."; exit 0; }
++
++# --- 3) Python-Umgebung mit Flask und Piper ---
++if [ ! -x "$ENV_DIR/bin/python" ]; then
++  say "Lege die Python-Umgebung an: $ENV_DIR"
++  "$PY" -m venv "$ENV_DIR"
++fi
++if ! "$ENV_DIR/bin/python" -c 'import flask, piper' 2>/dev/null; then
++  say "Installiere Flask und Piper (einmalig) ..."
++  "$ENV_DIR/bin/pip" install --quiet --upgrade pip
++  "$ENV_DIR/bin/pip" install --quiet --retries 10 --timeout 120 "flask>=2.3" piper-tts \
++    || fail "Flask/Piper konnten nicht installiert werden (Internet? Meldung siehe oben). Hinweis: Piper gibt es nicht fuer jedes System; ohne Piper laufen nur Online- und Pocket-Stimmen."
++fi
++
++# --- 4) Eine deutsche Stimme ---
++VOICES="$HOME/piper-voices"
++if [ "$OHNE_STIMMEN" = 0 ] && ! ls "$VOICES"/*.onnx >/dev/null 2>&1; then
++  say "Lade die Stimme de_DE-thorsten-medium nach $VOICES ..."
++  mkdir -p "$VOICES"
++  "$ENV_DIR/bin/python" -m piper.download_voices de_DE-thorsten-medium --download-dir "$VOICES" \
++    || warn "Stimme konnte nicht geladen werden (Internet?). Weitere Stimmen: $ENV_DIR/bin/python -m piper.download_voices <name> --download-dir $VOICES"
++fi
++
++# --- 5) Pocket TTS (optional) ---
++if [ "$MIT_POCKET" = 1 ]; then
++  case "$OS" in
++    *BSD) warn "Pocket TTS braucht PyTorch, das es fuer BSD nicht gibt. Ohne Pocket-Stimmen weiter." ;;
++    *)
++      PV="$TTS_ROOT/venv-pocket"
++      if ! "$PV/bin/python" -c 'import torch, pocket_tts' 2>/dev/null; then
++        say "Richte Pocket TTS ein (mehrere GB, dauert) ..."
++        mkdir -p "$TTS_ROOT/voices/pocket"
++        "$PY" -m venv "$PV" && "$PV/bin/pip" install --quiet --upgrade pip
++        CONS="$HIER/constraints-pocket.txt"; [ -f "$CONS" ] || CONS=/dev/null
++        if [ "$OS" = Darwin ]; then
++          "$PV/bin/pip" install --quiet --retries 10 --timeout 120 -c "$CONS" torch pocket-tts || warn "Pocket TTS konnte nicht installiert werden."
++        else
++          "$PV/bin/pip" install --quiet --retries 10 --timeout 120 -c "$CONS" torch --index-url https://download.pytorch.org/whl/cpu \
++            && "$PV/bin/pip" install --quiet --retries 10 --timeout 120 -c "$CONS" pocket-tts || warn "Pocket TTS konnte nicht installiert werden."
++        fi
++        if "$PV/bin/python" -c 'import torch, pocket_tts' 2>/dev/null; then
++          say "Lade das deutsche Pocket-Modell und alle Stimmen vorab ..."
++          HF_HOME="$TTS_ROOT/voices/pocket" HF_HUB_DISABLE_TELEMETRY=1 "$PV/bin/python" - <<'PY' || warn "Pocket-Modell konnte nicht geladen werden (Internet?)."
++from pocket_tts import TTSModel
++m = TTSModel.load_model(language="german")
++for v in ["jane", "alba", "bill_boerst", "caro_davy", "peter_yearsley", "stuart_bell", "anna", "azelma",
++          "charles", "eponine", "eve", "fantine", "george", "mary", "michael", "paul", "vera", "jean",
++          "daan", "estelle", "giovanni", "juergen", "lola", "rafael"]:
++    try:
++        m.get_state_for_audio_prompt(v)
++    except Exception as e:
++        print("Stimme nicht geladen:", v, str(e)[:80])
++PY
++        fi
++      fi ;;
++  esac
++fi
++
++# --- 6) Passwort und Start ---
++if [ -z "${WEB_PASSWORD:-}" ]; then
++  WEB_PASSWORD="$(LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c 12 || true)"
++  say "Kein WEB_PASSWORD gesetzt - fuer diesen Lauf wurde eines erzeugt: $WEB_PASSWORD"
++  say "(Benutzername beliebig. Eigenes festlegen:  WEB_PASSWORD=geheim bash start-portable.sh)"
++fi
++export WEB_PASSWORD
++mkdir -p "$PDF2MP3_DATA"
++say ""
++say "Start. Im Browser oeffnen:  http://localhost:$PORT   (nicht https)"
++say "Aus dem Heimnetz:  http://<IP-Adresse dieses Rechners>:$PORT   (IP: macOS 'ipconfig getifaddr en0', sonst 'hostname -I' oder 'ifconfig')"
++say "Beenden mit Strg+C. Die Daten liegen in $PDF2MP3_DATA"
++exec "$ENV_DIR/bin/python" "$HIER/webui.py"
+diff --git a/tests/common.py b/tests/common.py
+index f5a1973..76091c8 100644
+--- a/tests/common.py
++++ b/tests/common.py
+@@ -20,6 +20,12 @@ def setup(**env):
+     """Test-Umgebung vorbereiten (vor 'import webui' aufrufen). env-Werte None = Variable entfernen."""
+     os.environ["PDF2MP3_DATA"] = tempfile.mkdtemp(prefix="pdf2mp3-test-")
+     os.environ["PDF2MP3_LOCKDIR"] = tempfile.mkdtemp(prefix="pdf2mp3-lock-")
++    # Temporaere Ordner nach dem Test wieder entfernen (sonst sammeln sich viele hundert MB an und das Programm
++    # meldet irgendwann selbst "zu wenig Speicherplatz")
++    import atexit
++    import shutil
++    for key in ("PDF2MP3_DATA", "PDF2MP3_LOCKDIR"):
++        atexit.register(shutil.rmtree, os.environ[key], True)
+     for k, v in env.items():
+         if v is None:
+             os.environ.pop(k, None)
+diff --git a/tests/scenarios/s_benchmark.py b/tests/scenarios/s_benchmark.py
+new file mode 100644
+index 0000000..1d360ff
+--- /dev/null
++++ b/tests/scenarios/s_benchmark.py
+@@ -0,0 +1,58 @@
++"""tools/pocket-benchmark.py: laeuft mit einer Attrappe fuer pocket_tts, rechnet Echtzeitfaktor usw. richtig aus."""
++import importlib.util
++import json
++import os
++import subprocess
++import sys
++import tempfile
++from pathlib import Path
++
++sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
++import common  # noqa: E402
++from common import check, finish  # noqa: E402
++
++common.setup()
++root = Path(__file__).resolve().parent.parent.parent
++script = root / "tools" / "pocket-benchmark.py"
++fake = Path(tempfile.mkdtemp(prefix="fake-bench-"))
++(fake / "pocket_tts.py").write_text('''
++import time
++import numpy as np
++class TTSModel:
++    sample_rate = 24000
++    @classmethod
++    def load_model(cls, language=None, **kw):
++        return cls()
++    def get_state_for_audio_prompt(self, voice, **kw):
++        return {}
++    def generate_audio(self, state, text, **kw):
++        time.sleep(0.02)
++        return np.zeros(int(24000 * len(text) / 15.0), dtype="float32")
++''', encoding="utf-8")
++env = {**os.environ, "PYTHONPATH": str(fake)}
++out = Path(tempfile.mkdtemp()) / "erg.json"
++
++spec = importlib.util.spec_from_file_location("bench", script)
++bench = importlib.util.module_from_spec(spec)
++spec.loader.exec_module(bench)
++sents, n = bench.sentences(60)
++check(n >= 60 and len(sents) >= 3, f"Beispieltext: {n} Woerter in {len(sents)} Saetzen")
++
++r = subprocess.run([sys.executable, str(script), "--words", "60", "--json", str(out)], capture_output=True, text=True, env=env, timeout=120)
++check(r.returncode == 0, f"Benchmark laeuft durch (exit {r.returncode}) {r.stderr[-200:]}")
++check("Echtzeitfaktor" in r.stdout and "Min./1000 Wörter" in r.stdout and "Spitzen-RAM" in r.stdout, "Tabelle mit allen Spalten")
++res = json.loads(out.read_text(encoding="utf-8"))
++check(len(res) == 1 and res[0]["words"] == n, "ein Ergebnis fuer die Einstellung 'auto'")
++want_audio = sum(len(s) / 15.0 for s in sents)
++check(abs(res[0]["audio_s"] - want_audio) < 0.05, f"Hoerbuchlaenge stimmt ({res[0]['audio_s']} s, erwartet {want_audio:.2f} s)")
++check(abs(res[0]["rtf"] - res[0]["wall_s"] / res[0]["audio_s"]) < 0.01, "Echtzeitfaktor = Rechenzeit / Hoerbuchlaenge")
++check(abs(res[0]["min_per_1000_words"] - res[0]["wall_s"] / n * 1000 / 60) < 0.02, "Minuten je 1000 Woerter stimmen")
++check(res[0]["peak_ram_mb"] > 10 and 0 <= res[0]["cores_used"] <= (os.cpu_count() or 1) + 1, "RAM und Kernnutzung sind plausibel")
++
++r2 = subprocess.run([sys.executable, str(script), "--words", "30", "--threads", "1,2"], capture_output=True, text=True, env=env, timeout=120)
++check(r2.returncode == 0 and ("PyTorch fehlt" in r2.stdout or r2.stdout.count("\n") > 5), "Thread-Liste ohne PyTorch: Hinweis statt Absturz")
++
++r3 = subprocess.run([sys.executable, str(script), "--words", "30"], capture_output=True, text=True,
++                    env={k: v for k, v in os.environ.items() if k != "PYTHONPATH"}, timeout=60, cwd=tempfile.mkdtemp())
++check(r3.returncode != 0 and "pocket_tts nicht gefunden" in (r3.stdout + r3.stderr), "ohne Pocket-Umgebung: klare Meldung")
++finish()
+diff --git a/tests/scenarios/s_lexicon.py b/tests/scenarios/s_lexicon.py
+new file mode 100644
+index 0000000..5cfe31b
+--- /dev/null
++++ b/tests/scenarios/s_lexicon.py
+@@ -0,0 +1,124 @@
++"""Aussprache-Woerterbuch: Datei lesen, ersetzen, eingebaute deutsche Abkuerzungen, Weboberflaeche, Sprachausgabe."""
++import sys
++import tempfile
++from pathlib import Path
++
++sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
++import common  # noqa: E402
++from common import check, finish  # noqa: E402
++
++common.setup()
++import webui as w  # noqa: E402
++
++core = w.core
++
++# --- Datei lesen
++entries = core.parse_lexicon("# Kommentar\n\nGoethe = Gö-te\nEU=E U\nHbf =Hauptbahnhof\nx = a = b\nWeg =\nohne gleich\n= nur rechts\n")
++check(entries == [("Goethe", "Gö-te"), ("EU", "E U"), ("Hbf", "Hauptbahnhof"), ("x", "a = b"), ("Weg", "")],
++      "Zeilen werden gelesen (Kommentare, leere und kaputte Zeilen werden uebergangen)")
++
++# --- ersetzen
++rep = core.lexicon_replacer(entries)
++check(rep("Goethe und die EU.") == "Gö-te und die E U.", "Woerter werden ersetzt")
++check(rep("Goethes Haus") == "Goethes Haus", "nur ganze Woerter (Goethes bleibt)")
++check(rep("EUROPA und eu") == "EUROPA und eu", "Gross-/Kleinschreibung zaehlt, Teilwoerter bleiben")
++check(rep("am Hbf, dem Hbf.") == "am Hauptbahnhof, dem Hauptbahnhof.", "mehrfach und vor Satzzeichen")
++check(rep("Der Weg ist weit") == "Der  ist weit", "leere Aussprache entfernt den Text")
++check(core.lexicon_replacer([])("unveraendert") == "unveraendert", "leeres Woerterbuch aendert nichts")
++long_first = core.lexicon_replacer([("Dr.", "Doktor"), ("Dr. Müller", "Doktor Mühler")])
++check(long_first("bei Dr. Müller und Dr. Meier") == "bei Doktor Mühler und Doktor Meier", "laengster Eintrag zuerst")
++check(core.lexicon_replacer([("a.b", "X")])("a.b und aXb") == "X und aXb", "Sonderzeichen werden woertlich genommen")
++check(core.lexicon_replacer([("A", "\\1")])("A") == "\\1", "Rueckwaertsstriche in der Aussprache bleiben unveraendert")
++
++# --- deutsche Stimmen erkennen
++for vid, want in (("de_DE-thorsten-medium", True), ("edge:de-DE-KatjaNeural", True), ("pocket:german/jane", True),
++                  ("gtts:de", True), ("edge:en-US-JennyNeural", False), ("en_US-lessac-medium", False),
++                  ("pocket:french/jane", False), ("", False)):
++    check(core.voice_is_german(vid) is want, f"voice_is_german({vid!r}) = {want}")
++
++# --- Sprachausgabe bekommt den ersetzten Text
++spoken = []
++
++
++def fake_synth(text, model, tmp, name, speed=1.0):
++    spoken.append(text)
++    p = Path(tmp) / ("s%s.flac" % name)
++    common.silence(p, 1.0)
++    return [(p, 1.0)]
++
++
++core.synth_chunk = fake_synth
++
++
++def run(voice, lexicon):
++    spoken.clear()
++    work, out = Path(tempfile.mkdtemp()), Path(tempfile.mkdtemp())
++    core.render_audio([("Siehe z. B. Goethe usw. in der EU.", None)], object(), work, out, "T", fmt="wav",
++                      voice_id=voice, lexicon=lexicon)
++    return spoken[0]
++
++
++check(run("de_DE-thorsten-medium", None) == "Siehe zum Beispiel Gö-te und so weiter in der E U.",
++      "deutsche Stimme: eingebaute Abkuerzungen und mitgelieferte Standardbibliothek")
++check(run("en_US-lessac-medium", None) == "Siehe z. B. Goethe usw. in der EU.",
++      "andere Sprache: Abkuerzungen bleiben unberuehrt")
++check(run("de_DE-thorsten-medium", [("Goethe", "Gothe"), ("z. B.", "zum Bleistift"), ("EU", "Europa")])
++      == "Siehe zum Bleistift Gothe und so weiter in der Europa.",
++      "eigene Eintraege gelten und schlagen eingebaute und die Standardbibliothek")
++
++# --- Weboberflaeche
++c = w.app.test_client()
++r = c.get("/aussprache")
++check(r.status_code == 200 and "Goethe = Gö-te" in r.get_data(as_text=True), "Seite zeigt Beispiele, wenn noch nichts gespeichert ist")
++check(c.get("/").status_code == 200 and "/aussprache" in c.get("/").get_data(as_text=True), "Link auf der Startseite")
++r = c.post("/aussprache", data={"text": "Goethe = Gö-te\r\nBoese </textarea><b>x</b> = y\r\n"})
++check(r.status_code == 302 and "/aussprache?ok=1" in r.headers["Location"], "Speichern leitet zurueck")
++check(w.LEX_FILE.read_text(encoding="utf-8") == "Goethe = Gö-te\nBoese </textarea><b>x</b> = y\n", "Datei gespeichert (Zeilenenden vereinheitlicht)")
++html = c.get("/aussprache?ok=1").get_data(as_text=True)
++check("Gespeichert" in html and "&lt;/textarea&gt;" in html and "</textarea><b>" not in html, "Anzeige ist gegen HTML-Einschleusung geschuetzt")
++check(w.load_lexicon()[0] == ("Goethe", "Gö-te"), "load_lexicon liest die gespeicherte Datei")
++w.LEX_FILE.unlink()
++check(w.load_lexicon() == [], "ohne Datei: leeres Woerterbuch")
++# --- Standardbibliothek und Sprachen
++import re as _re
++lib = core.default_library("de")
++check(len(lib) > 300 and ("Goethe", "Gö-te") in lib, f"mitgelieferte deutsche Standardbibliothek wird geladen ({len(lib)} Eintraege)")
++check(not any(_re.fullmatch(r"[\d.,:%\s]+", k) for k, _ in lib), "keine reinen Zahlen in der Standardbibliothek (die rechnet das Programm im Zusammenhang)")
++check(not any(k in ("Post", "So.", "Fr.") for k, _ in lib), "Post/So./Fr. sind nicht in der Standardbibliothek")
++check(core.default_library("fr") == [] and core.default_library("") == [], "andere Sprachen: noch keine Standardbibliothek")
++same = core.lexicon_replacer(lib)("Am 15.03.2024 um 14:30 Uhr, 3,14 und 10 % im Jahr 1989.")
++check(same == "Am 15.03.2024 um 14:30 Uhr, 3,14 und 10 % im Jahr 1989.", "Standardbibliothek zerstoert die Zahlen-Erkennung nicht")
++for vid, lang in (("edge:ru-RU-SvetlanaNeural", "ru"), ("zh_CN-huayan-medium", "zh"), ("pocket:french/jane", "fr"),
++                  ("hf:facebook/mms-tts-deu", "de"), ("coqui:tts_models/de/thorsten/tacotron2-DCA", "de"), ("", "")):
++    check(core.voice_language(vid) == lang, f"voice_language({vid!r}) = {lang!r}")
++
++w.LEX_FILE.write_text("X = allgemein\nNur = allgemein\n", encoding="utf-8")
++c.post("/aussprache", data={"sprache": "de", "text": "X = deutsch\n"})
++check(w.lex_file("de").name == "aussprache-de.txt" and w.lex_file("de").exists(), "Datei je Sprache wird gespeichert")
++d = dict(w.load_lexicon("de"))
++check(d["X"] == "deutsch" and d["Nur"] == "allgemein", "Spracheintraege schlagen die allgemeinen")
++check(dict(w.load_lexicon("en"))["X"] == "allgemein" and dict(w.load_lexicon(""))["X"] == "allgemein", "andere Sprachen sehen nur die allgemeinen")
++html = c.get("/aussprache?sprache=de").get_data(as_text=True)
++check('<option value="de" selected>' in html and "Russisch" in html, "Seite zeigt die Sprachliste mit der gewaehlten Sprache")
++check("X = deutsch" in html and "mitgelieferte" in html, "Seite der Sprache zeigt den eigenen Text und die Bibliothek")
++check("allgemein" in c.get("/aussprache?sprache=unsinn").get_data(as_text=True), "ungueltige Sprache faellt auf 'alle' zurueck")
++std = c.get("/aussprache/standard?sprache=de")
++check(std.status_code == 200 and "Goethe = Gö-te" in std.get_data(as_text=True) and std.mimetype == "text/plain", "Standardbibliothek ist einsehbar")
++check(c.get("/aussprache/standard?sprache=fr").status_code == 404, "Sprache ohne Bibliothek: 404")
++w.lex_file("de").unlink()
++w.LEX_FILE.unlink()
++# --- Lokale deutsche Stimmen bekommen ausgeschriebene Zahlen, Online-Stimmen und andere Sprachen nicht
++def run2(voice):
++    spoken.clear()
++    core.render_audio([("Im Jahr 1989, am 15.03.2024 um 14:30 Uhr.", None)], object(), Path(tempfile.mkdtemp()),
++                      Path(tempfile.mkdtemp()), "T", fmt="wav", voice_id=voice, lexicon=[])
++    return spoken[0]
++
++
++WANT = "Im Jahr neunzehnhundertneunundachtzig, am fünfzehnten März zweitausendvierundzwanzig um vierzehn Uhr dreißig."
++check(run2("de_DE-thorsten-medium") == WANT, "Piper (deutsch): Jahreszahl, Datum und Uhrzeit werden ausgeschrieben")
++check(run2("hf:facebook/mms-tts-deu") == WANT, "Hugging Face (deutsch): ebenso")
++check("1989" in run2("edge:de-DE-KatjaNeural"), "Edge (online): Ziffern bleiben, die Stimme liest sie selbst")
++check("1989" in run2("en_US-lessac-medium"), "englische Piper-Stimme: Ziffern bleiben")
++check("1989" in run2("pocket:german/jane"), "Pocket: wird in der Engine ausgeschrieben, nicht doppelt")
++finish()
+diff --git a/tests/scenarios/s_pocket.py b/tests/scenarios/s_pocket.py
+new file mode 100644
+index 0000000..587c5e2
+--- /dev/null
++++ b/tests/scenarios/s_pocket.py
+@@ -0,0 +1,295 @@
++"""Pocket TTS: Stimmenliste, Engine-Start, Sprechen, Fehlerfall - mit Attrappe fuer das Paket pocket_tts
++(kein Modell, kein Internet noetig)."""
++import os
++import sys
++import tempfile
++import wave
++from pathlib import Path
++
++sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
++import common  # noqa: E402
++from common import check, finish  # noqa: E402
++
++common.setup()
++root = Path(tempfile.mkdtemp(prefix="tts-root-"))
++os.environ["TTS_ROOT"] = str(root)
++
++# Attrappe des Pakets pocket_tts (liefert eine kurze Schwingung; Stimme "kaputt" loest einen Fehler aus)
++fake = Path(tempfile.mkdtemp(prefix="fake-pocket-"))
++(fake / "pocket_tts.py").write_text('''
++import os
++import numpy as np
++class _A:
++    def __init__(self, a): self.a = a
++    def numpy(self): return self.a
++class TTSModel:
++    sample_rate = 24000
++    @classmethod
++    def load_model(cls, language=None, **kw):
++        if language == "unbekannt":
++            raise RuntimeError("Sprache nicht bekannt")
++        offline = os.environ.get("HF_HUB_OFFLINE") == "1"
++        if os.environ.get("FAKE_ENV_LOG"):
++            open(os.environ["FAKE_ENV_LOG"], "a").write(("offline" if offline else "online") + "\\n")
++        if os.environ.get("FAKE_MISS") and offline:
++            raise RuntimeError("Cannot find the requested files in the local cache and outgoing traffic has been disabled.")
++        m = cls(); m.language = language; m.temp = 1.0; return m
++    def get_state_for_audio_prompt(self, voice, **kw):
++        if voice == "kaputt":
++            raise RuntimeError("Stimme nicht gefunden")
++        return {"voice": voice, "lang": self.language}
++    def generate_audio(self, state, text, **kw):
++        import os
++        if os.environ.get("FAKE_LOG"):
++            open(os.environ["FAKE_LOG"], "a", encoding="utf-8").write(text + "\\n")
++        if "FEHLER" in text:
++            raise RuntimeError("Absturz im Test")
++        dur = max(0.5, len(text) / 15.0)
++        if "ZUSTOTTERN" in text and self.temp >= 0.99:      # nur bei normaler Temperatur zu lang
++            dur *= 6
++        if "HARTNAECKIG" in text:                           # immer zu lang
++            dur *= 6
++        t = np.arange(int(24000 * dur)) / 24000
++        return _A((0.2 * np.sin(2 * np.pi * 220 * t)).astype("float32"))
++''', encoding="utf-8")
++(fake / "torch.py").write_text("""
++_n = 4
++def get_num_threads(): return _n
++def set_num_threads(n):
++    global _n
++    _n = n
++""", encoding="utf-8")
++os.environ["PYTHONPATH"] = str(fake) + os.pathsep + os.environ.get("PYTHONPATH", "")
++
++import pdf2mp3 as core  # noqa: E402
++
++# 1) ohne Umgebung: keine Pocket-Stimmen, Engine meldet sich verstaendlich
++check(not any(k.startswith("pocket:") for k in core.backend_voices()), "ohne venv-pocket keine Pocket-Stimmen")
++try:
++    core.open_voice("pocket:german/jane")
++    check(False, "ohne venv-pocket muss ein Fehler kommen")
++except RuntimeError as e:
++    check("--with-pocket" in str(e), "Fehlermeldung nennt --with-pocket")
++
++# 2a) halb fertige Umgebung (Python da, aber torch/pocket_tts fehlen, z. B. Download abgebrochen): keine Stimmen
++(root / "venv-pocket" / "bin").mkdir(parents=True)
++(root / "venv-pocket" / "bin" / "python").symlink_to(sys.executable)
++check(not any(k.startswith("pocket:") for k in core.backend_voices()), "halb fertige Umgebung bietet keine Stimmen an")
++try:
++    core.open_voice("pocket:german/jane")
++    check(False, "halb fertige Umgebung muss einen Fehler melden")
++except RuntimeError as e:
++    check("nicht (vollstaendig) installiert" in str(e), "Fehler nennt unvollstaendige Installation")
++# 2b) vollstaendige Umgebung (torch und pocket_tts vorhanden)
++sp = root / "venv-pocket" / "lib" / "python3.12" / "site-packages"
++(sp / "torch").mkdir(parents=True)
++(sp / "pocket_tts").mkdir(parents=True)
++v = core.backend_voices()
++pv = {k: n for k, n in v.items() if k.startswith("pocket:")}
++check(len(pv) == len(core.POCKET_VOICES) == 24, f"24 Pocket-Stimmen in der Liste ({len(pv)})")
++check("pocket:german/jane" in pv and "pocket:german/juergen" in pv, "Jane und Juergen sind dabei")
++check(pv["pocket:german/bill_boerst"].startswith("Bill Boerst"), "Anzeigename schoen formatiert")
++check(core.engine_name("pocket:german/jane") == "Pocket TTS" and not core.is_online("pocket:german/jane"),
++      "Engine heisst Pocket TTS und arbeitet offline")
++check(core.split_voice("pocket:german/jane") == ("pocket", "german/jane"), "Stimmen-ID wird richtig zerlegt")
++
++# 3) weitere Sprache ueber voices.conf
++(root / "config").mkdir()
++(root / "config" / "voices.conf").write_text("POCKET_LANGS=(german french)\n", encoding="utf-8")
++v = core.backend_voices()
++check("pocket:french/jane" in v and "pocket:german/jane" in v, "weitere Sprache aus voices.conf erscheint")
++
++# 4) Sprechen
++eng = core.open_voice("pocket:german/jane")
++try:
++    out = Path(tempfile.mkdtemp()) / "t.wav"
++    eng.speak("Guten Abend, liebe Hoererinnen und Hoerer.", out)
++    with wave.open(str(out)) as w:
++        secs = w.getnframes() / w.getframerate()
++    check(out.exists() and 2.0 < secs < 4.0, f"WAV erzeugt ({secs:.2f} s)")
++    # 5) Fehler im Modell wird als verstaendlicher Fehler weitergegeben, Engine lebt weiter
++    try:
++        eng.speak("FEHLER", Path(tempfile.mkdtemp()) / "x.wav")
++        check(False, "Fehler im Modell muss gemeldet werden")
++    except RuntimeError as e:
++        check("Absturz im Test" in str(e), "Modellfehler kommt als Meldung an")
++    out2 = Path(tempfile.mkdtemp()) / "t2.wav"
++    eng.speak("Und weiter geht es.", out2)
++    check(out2.exists(), "nach einem Fehler spricht die Engine weiter")
++finally:
++    eng.close()
++
++# 6) falsche Stimme / Sprache: Laden scheitert mit Meldung
++for vid, wort in (("pocket:german/kaputt", "Stimme nicht gefunden"), ("pocket:unbekannt/jane", "Sprache nicht bekannt")):
++    try:
++        core.open_voice(vid).close()
++        check(False, f"{vid}: Laden muss scheitern")
++    except RuntimeError as e:
++        check(wort in str(e), f"{vid}: Meldung enthaelt '{wort}'")
++
++# 7) Bezeichnung in Listen
++check("Jane" in core.voice_label("pocket:german/jane"), "voice_label zeigt den Namen") if hasattr(core, "voice_label") else None
++
++# 8) Weboberflaeche: eigene Gruppe "Pocket TTS" mit allen Stimmen
++import webui as w  # noqa: E402
++groups = dict(w.voice_groups())
++pg = [g for g in groups if g.startswith("Pocket TTS")]
++check(len(pg) == 1, "Weboberflaeche zeigt eine Pocket-Gruppe")
++if pg:
++    ids = [vid for vid, _ in groups[pg[0]]]
++    check("pocket:german/jane" in ids and "pocket:french/jane" in ids, "Stimmen in der Gruppe (deutsch und franzoesisch)")
++    check("offline" in pg[0] and "ONLINE" not in pg[0], "Gruppe ist als offline gekennzeichnet")
++
++# 9) Installer laedt alle Stimmen vorab (Liste muss zu pdf2mp3.py passen)
++inst = (Path(__file__).resolve().parent.parent.parent / "install-pdf2mp3.sh").read_text(encoding="utf-8")
++check(all(f'"{v}"' in inst for v in core.POCKET_VOICES), "Installer laedt alle 24 Stimmen vorab")
++check('chown -R "$run_user"' in inst and "TTS_RUN_USER" in inst, "Installer uebergibt den Stimmen-Cache an den Dienstbenutzer")
++
++# 10) Fehlermeldungen nennen die wirkliche Ursache statt pauschal Speichermangel
++m1 = core._worker_death_message(1, "ModuleNotFoundError: No module named 'numpy'")
++check("Python-Modul" in m1 and "numpy" in m1 and "Arbeitsspeicher" not in m1, "fehlendes Modul wird als solches gemeldet")
++m2 = core._worker_death_message(1, "PermissionError: [Errno 13] Permission denied: '/opt/tts'")
++check("Schreibrechte" in m2, "fehlende Schreibrechte werden gemeldet")
++m3 = core._worker_death_message(-9, "")
++check("Arbeitsspeicher" in m3, "Abbruch durch Signal 9 wird als Speichermangel gemeldet")
++check("Arbeitsspeicher" not in core._worker_death_message(1, "RuntimeError: kaputt"), "anderer Fehler ohne falschen Speicher-Hinweis")
++
++# 11) Zahlen werden fuer Pocket TTS ausgeschrieben
++N = core.normalize_de
++cases = {
++    "Im Jahr 1989 fiel die Mauer.": "Im Jahr neunzehnhundertneunundachtzig fiel die Mauer.",
++    "Am 15.03.2024 um 14:30 Uhr.": "Am fünfzehnten März zweitausendvierundzwanzig um vierzehn Uhr dreißig.",
++    "Es kostet 3,50 € oder 12 %.": "Es kostet drei Euro fünfzig oder zwölf Prozent.",
++    "Die Zahl 1.234.567": "Die Zahl eine Million zweihundertvierunddreißigtausendfünfhundertsiebenundsechzig",
++    "1001 und 105 und 21": "eintausendeins und einhundertfünf und einundzwanzig",
++    "Von 1939 bis 1945 gab es 1500 Euro": "Von neunzehnhundertneununddreißig bis neunzehnhundertfünfundvierzig gab es eintausendfünfhundert Euro",
++    "5 km, 3,14 und 21 °C": "fünf Kilometer, drei Komma eins vier und einundzwanzig Grad Celsius",
++    "B12, A4 und 3D bleiben": "B12, A4 und 3D bleiben",
++    "Kein Zahlentext hier.": "Kein Zahlentext hier.",
++    "1989 fiel die Mauer.": "neunzehnhundertneunundachtzig fiel die Mauer.",
++    "Das Buch erschien 1925.": "Das Buch erschien neunzehnhundertfünfundzwanzig.",
++    "Etwa 1500 Menschen und 1200 Teilnehmer": "Etwa eintausendfünfhundert Menschen und eintausendzweihundert Teilnehmer",
++}
++for src, want in cases.items():
++    check(N(src) == want, f"normalize_de: {src!r}")
++check(core.number_to_german(0) == "null" and core.number_to_german(2000000) == "zwei Millionen",
++      "number_to_german: null, zwei Millionen")
++
++import tempfile as _tf
++log = Path(_tf.mkdtemp()) / "gesprochen.txt"
++os.environ["FAKE_LOG"] = str(log)
++eng = core.open_voice("pocket:german/jane")
++try:
++    eng.speak("Im Jahr 1989 waren es 21 Personen.", Path(_tf.mkdtemp()) / "n.wav")
++finally:
++    eng.close()
++spoken = log.read_text(encoding="utf-8")
++check("neunzehnhundertneunundachtzig" in spoken and "einundzwanzig" in spoken and "1989" not in spoken,
++      "Pocket-Engine uebergibt ausgeschriebene Zahlen")
++check("pip_retry torch --index-url https://download.pytorch.org/whl/cpu" in inst,
++      "Installer nimmt den CPU-Index fuer PyTorch auch auf ARM")
++cons = (Path(__file__).resolve().parent.parent.parent / "constraints-pocket.txt").read_text(encoding="utf-8")
++check(cons in inst, "constraints-pocket.txt steht unveraendert im Installer")
++check("tokenizers==0.23.3" in cons and "pocket-tts==4.0.1" in cons, "tokenizers und pocket-tts sind festgelegt")
++check('pip_retry -c "$cons" pocket-tts' in inst, "Installer nutzt die festgelegten Versionen")
++check("--uninstall" in inst and "ZUERST entfernen" in inst, "Installer weist auf das Entfernen der alten Version hin")
++
++# 12) Namensnennung und Hinweis in den Metadaten, Musik-Standard 5 %
++import inspect
++c1 = core.voice_credit("pocket:german/jane")
++check("Jane" in c1 and "VCTK" in c1 and "CC BY 4.0" in c1 and "privaten Gebrauch" in c1, "Jane: Quelle, Lizenz und Hinweis")
++check("nicht-kommerzielle" in core.voice_credit("pocket:german/jean"), "Jean: nur nicht-kommerziell")
++check("nicht geklaert" in core.voice_credit("pocket:german/juergen"), "Juergen: Lizenz ungeklaert wird so gesagt")
++check("privaten Gebrauch" in core.voice_credit("edge:de-DE-KatjaNeural"), "andere Engines: allgemeiner Hinweis")
++check(inspect.signature(core.encode_group).parameters["bgvol"].default == 5, "Musik-Standard im Kern: 5 %")
++check('value="5"' in (Path(__file__).resolve().parent.parent.parent / "webui.py").read_text(encoding="utf-8"),
++      "Musik-Standard im Formular: 5 %")
++# 13) Qualitaetspruefung: zu lange Abschnitte werden neu gesprochen
++def gesprochen(text):
++    log2 = Path(tempfile.mkdtemp()) / "q.txt"
++    os.environ["FAKE_LOG"] = str(log2)
++    e = core.open_voice("pocket:german/jane")
++    try:
++        o = Path(tempfile.mkdtemp()) / "q.wav"
++        e.speak(text, o)
++        with wave.open(str(o)) as w2:
++            secs2 = w2.getnframes() / w2.getframerate()
++        n = len(log2.read_text(encoding="utf-8").splitlines()) if log2.exists() else 0
++        return e, secs2, n
++    finally:
++        e.close()
++
++e1, s1, n1 = gesprochen("Ein ganz normaler Satz ohne jede Besonderheit.")
++check(n1 == 1 and e1.qc_retried == 0 and not e1.quality_notes, "normaler Satz: ein Versuch, kein Hinweis")
++e2, s2, n2 = gesprochen("ZUSTOTTERN: dieser Satz klingt zuerst viel zu lang.")
++check(n2 == 2 and e2.qc_retried == 1 and not e2.quality_notes and s2 < 6, f"zu lang: ein neuer Versuch genuegt ({n2} Versuche, {s2:.1f} s)")
++e3, s3, n3 = gesprochen("HARTNAECKIG: dieser Satz bleibt immer viel zu lang.")
++check(n3 == 3 and e3.qc_retried == 1 and len(e3.quality_notes) == 1, f"bleibt zu lang: 3 Versuche, dann Hinweis ({n3})")
++e4, s4, n4 = gesprochen("HARTNAECKIG")
++check(n4 == 1 and not e4.quality_notes, "sehr kurzer Text wird nicht geprueft")
++os.environ["PDF2MP3_POCKET_QC"] = "0"
++e5, s5, n5 = gesprochen("HARTNAECKIG: Pruefung ist hier ausgeschaltet worden.")
++check(n5 == 1 and not e5.quality_notes, "Pruefung laesst sich mit PDF2MP3_POCKET_QC=0 abschalten")
++del os.environ["PDF2MP3_POCKET_QC"]
++check(core.speech_ratio("x" * 150, 10.0) == 1.0, "speech_ratio: 150 Zeichen in 10 s = erwartet")
++
++# Hinweis am Ende der Produktion
++os.environ["FAKE_LOG"] = str(Path(tempfile.mkdtemp()) / "r.txt")
++eng = core.open_voice("pocket:german/jane")
++work, outd = Path(tempfile.mkdtemp()), Path(tempfile.mkdtemp())
++files, note = core.render_audio([("ZUSTOTTERN: erster Abschnitt, der sich verhaspelt.", None),
++                                 ("HARTNAECKIG: zweiter Abschnitt, der immer zu lang bleibt.", None),
++                                 ("Dritter Abschnitt ist ganz normal und unauffaellig.", None)],
++                                eng, work, outd, "T", fmt="wav", voice_id="pocket:german/jane")
++check("neu gesprochen" in note and "anhören" in note and "HARTNAECKIG" in note, f"Hinweis nennt Wiederholungen und auffaellige Abschnitte: {note!r}")
++# 14) Speicher-Rechte: zuerst offline lesen, nur bei Bedarf und beschreibbarem Ordner online nachladen
++cache_dir = root / "voices" / "pocket"
++cache_dir.mkdir(parents=True, exist_ok=True)
++envlog = Path(_tf.mkdtemp()) / "env.txt"
++os.environ["FAKE_ENV_LOG"] = str(envlog)
++os.environ.pop("FAKE_MISS", None)
++core.open_voice("pocket:german/jane").close()
++check(envlog.read_text().split() == ["offline"], "normal: das Modell wird nur aus dem lokalen Speicher geladen (offline)")
++envlog.unlink()
++os.environ["FAKE_MISS"] = "1"
++core.open_voice("pocket:german/mary").close()
++check(envlog.read_text().split() == ["offline", "online"], "fehlt etwas und der Ordner ist beschreibbar: einmal online nachladen")
++envlog.unlink()
++_real_access = os.access
++os.access = lambda p, m: False if str(p).endswith("voices/pocket") else _real_access(p, m)
++try:
++    core.open_voice("pocket:german/mary")
++    check(False, "nicht beschreibbarer Ordner: Fehler erwartet")
++except RuntimeError as e:
++    check("Installationsskript" in str(e) and envlog.read_text().split() == ["offline"],
++          "fehlt etwas und der Ordner ist nicht beschreibbar: kein Nachladen, klare Meldung")
++finally:
++    os.access = _real_access
++os.environ.pop("FAKE_MISS", None)
++pe = core._worker_death_message(1, "PermissionError: [Errno 13] Permission denied: '/opt/tts/voices/pocket/hub/tmpabc'")
++check("sudo chown -R" in pe and "/opt/tts/voices/pocket " in pe and "tmpabc" in pe, "Schreibrechte-Fehler nennt den Reparaturbefehl")
++# 15) Rechen-Threads und Messwerte
++e0 = core.open_voice("pocket:german/jane")
++check(e0.threads == 4, f"Standard: die Engine meldet die Threads des Modells ({e0.threads})")
++e0.close()
++os.environ["PDF2MP3_POCKET_THREADS"] = "3"
++e3 = core.open_voice("pocket:german/jane")
++check(e3.threads == 3, f"PDF2MP3_POCKET_THREADS=3 begrenzt die Rechen-Threads ({e3.threads})")
++e3.close()
++os.environ["PDF2MP3_POCKET_THREADS"] = "abc"
++e4 = core.open_voice("pocket:german/jane")
++check(e4.threads == 4, "ungueltiger Wert wird ignoriert")
++e4.close()
++del os.environ["PDF2MP3_POCKET_THREADS"]
++os.environ["FAKE_LOG"] = str(Path(_tf.mkdtemp()) / "m.txt")
++em = core.open_voice("pocket:german/jane")
++files, note = core.render_audio([("Das ist der erste Abschnitt mit einigen Woertern darin.", None),
++                                 ("Und hier kommt noch ein zweiter ganz normaler Abschnitt.", None)],
++                                em, Path(_tf.mkdtemp()), Path(_tf.mkdtemp()), "T", fmt="wav", voice_id="pocket:german/jane")
++check(em.stat_words == 18 and em.stat_audio > 2 and em.stat_compute > 0, f"Zaehler: {em.stat_words} Woerter, {em.stat_audio:.1f} s Hoerbuch")
++check("Pocket TTS Messwerte" in note and "Echtzeitfaktor" in note and "18 Wörter" in note and "Rechen-Threads: 4" in note,
++      f"Hinweis nennt Echtzeitfaktor, Woerter und Threads: {note!r}")
++check("Echtzeitfaktor 0,0" in note and "0.0" not in note.split("Echtzeitfaktor")[1][:6], "Zahlen im Hinweis mit Komma")
++check("POCKET_THREADS:PDF2MP3_POCKET_THREADS" in inst, "Installer reicht POCKET_THREADS an den Dienst weiter")
++check(core._dur(37) == "37 s" and core._dur(245) == "4 min 05 s" and core._dur(11520) == "3 h 12 min", "_dur: Sekunden lesbar")
++finish()
+diff --git a/tests/scenarios/s_skip.py b/tests/scenarios/s_skip.py
+new file mode 100644
+index 0000000..af81b28
+--- /dev/null
++++ b/tests/scenarios/s_skip.py
+@@ -0,0 +1,60 @@
++"""Nicht vorlesen: Eintraege lesen, Stempel/Kopfzeilen entfernen, allgemeine Liste und Feld je Buch, Ablauf bis zum Text."""
++import sys
++from pathlib import Path
++
++sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
++import common  # noqa: E402
++from common import check, fake_engine, finish, upload, wait_final  # noqa: E402
++
++common.setup(PDF2MP3_AUTO_RESUME="0")
++import webui as w  # noqa: E402
++
++core = w.core
++
++# --- Eintraege lesen
++e = core.parse_skiplist("# Kommentar\n\nUniversitätsbibliothek   Heidelberg\nab\n*\n# #\n  Seite # von #  \nDigitalisiert von *\n")
++check(e == ["Universitätsbibliothek Heidelberg", "Seite # von #", "Digitalisiert von *"],
++      "Eintraege: Kommentare, Leerzeilen und zu kurze Eintraege fallen weg")
++check(len(core.parse_skiplist("\n".join(f"Eintrag Nummer {i}" for i in range(900)))) == core.SKIP_MAX_ENTRIES, "hoechstens 500 Eintraege")
++check(max(len(x) for x in core.parse_skiplist("x" * 1000)) == core.SKIP_MAX_LEN, "Eintraege werden auf 200 Zeichen gekuerzt")
++
++# --- entfernen
++S = core.strip_unwanted
++t = "Das ist der erste Satz.\nUniversitätsbibliothek\nHeidelberg\nDas ist der zweite Satz."
++check(S(t, ["Universitätsbibliothek Heidelberg"]) == "Das ist der erste Satz.\n\nDas ist der zweite Satz.",
++      "Stempel ueber zwei Zeilen wird entfernt, Absatzgrenze bleibt")
++check(S("A UNIVERSITÄTSBIBLIOTHEK HEIDELBERG B", ["Universitätsbibliothek Heidelberg"]) == "A B", "Gross-/Kleinschreibung egal, kein doppeltes Leerzeichen")
++check(S("Text Seite 5 von 120 weiter", ["Seite # von #"]) == "Text weiter", "# steht fuer Zahlen")
++check(S("Text Seite fünf von 120 weiter", ["Seite # von #"]) == "Text Seite fünf von 120 weiter", "# steht nur fuer Ziffern")
++check(S("Eins\nDigitalisiert von Google Books 2012\nZwei", ["Digitalisiert von *"]) == "Eins\n\nZwei", "* steht fuer beliebigen Text bis zum Zeilenende")
++check(S("Beiseite 5 von 12 und Heidelberger", ["Seite # von #", "Heidelberg"]) == "Beiseite 5 von 12 und Heidelberger", "nur ganze Woerter")
++check(S("Preis (c) 2020 Verlag Meier.", ["(c) 2020 Verlag"]) == "Preis Meier.", "Sonderzeichen werden woertlich genommen")
++check(S("Nichts zu tun hier.", ["Stempel"]) == "Nichts zu tun hier." and S("Text", []) == "Text" and S("Text", None) == "Text",
++      "ohne Treffer oder ohne Liste bleibt der Text gleich")
++
++# --- Weboberflaeche und Auftrag
++c = w.app.test_client()
++check("Universitätsbibliothek Heidelberg" in c.get("/nicht-vorlesen").get_data(as_text=True), "Seite zeigt Beispiele, wenn noch nichts gespeichert ist")
++check("/nicht-vorlesen" in c.get("/").get_data(as_text=True) and 'name="skip"' in c.get("/").get_data(as_text=True),
++      "Link und Feld je Buch auf der Startseite")
++r = c.post("/nicht-vorlesen", data={"text": "Bibliothek der Muster-Universität\r\n"})
++check(r.status_code == 302 and w.SKIP_FILE.read_text(encoding="utf-8") == "Bibliothek der Muster-Universität\n", "allgemeine Liste wird gespeichert")
++check(w.skip_entries({"skip": "Nur fuer dieses Buch"}) == ["Bibliothek der Muster-Universität", "Nur fuer dieses Buch"],
++      "allgemeine Liste und Eintraege des Buchs werden zusammengefuehrt")
++
++fake_engine(w, voices=("de_DE-thorsten-medium",), seconds=5.0)
++body = ("Es war einmal ein kleines Dorf am Rande eines grossen Waldes. Die Menschen dort lebten einfach und zufrieden.\n"
++        "Bibliothek der Muster-Universität\n"
++        "Jeden Morgen gingen die Kinder zur Schule und lernten Lesen und Schreiben.\n"
++        "Digitalisiert von Google 2012\n"
++        "Am Abend sassen alle zusammen am Feuer und erzählten sich Geschichten.\n"
++        "Seite 17 von 230\n").encode("utf-8")
++upload(c, [("Stempelbuch.txt", body)], skip="Digitalisiert von *\nSeite # von #")
++check(wait_final(w), "Auftrag wird fertig")
++j = list(w.jobs.values())[0]
++text = (w.OUTPUTS / j["id"] / "text.txt").read_text(encoding="utf-8")
++check(j["status"] == "fertig" and "Es war einmal" in text and "Am Abend sassen" in text, "Buchtext bleibt erhalten")
++check("Muster-Universität" not in text and "Digitalisiert" not in text and "Google" not in text and "Seite 17" not in text,
++      "Stempel (allgemeine Liste), Digitalisiert-Vermerk und Seitenzaehler (Liste des Buchs) sind entfernt")
++check("Nicht vorlesen: 3 Einträge" in j["settings"], f"Einstellungen nennen die Eintraege: {j['settings']}")
++finish()
+diff --git a/tests/scenarios/s_studio.py b/tests/scenarios/s_studio.py
+new file mode 100644
+index 0000000..af6ef80
+--- /dev/null
++++ b/tests/scenarios/s_studio.py
+@@ -0,0 +1,132 @@
++"""Stimmenstudio: Seite, Hoerproben (Zwischenspeicher, gruener Status, Sperre), Bewertung 1-5, Download, ZIP."""
++import io
++import subprocess
++import sys
++import zipfile
++from pathlib import Path
++
++sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
++import common  # noqa: E402
++from common import check, finish  # noqa: E402
++
++common.setup()
++import webui as w  # noqa: E402
++
++core = w.core
++core.find_voices = lambda *a, **k: ["de_DE-test-low"]
++core.backend_voices = lambda *a, **k: {"pocket:german/jane": "Jane (german)", "pocket:german/mary": "Mary (german)"}
++
++calls = []
++
++
++def fake_render(chunks, model, work, outdir, title, **kw):
++    calls.append((chunks[0][0], kw.get("voice_id"), kw.get("lexicon"), kw.get("fmt"), kw.get("kbps")))
++    out = Path(outdir) / "probe.mp3"
++    subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "anullsrc=r=22050:cl=mono",
++                    "-t", "0.3", str(out)], check=True)
++    return [out], ""
++
++
++core.render_audio = fake_render
++core.open_voice = lambda vid, *a, **k: object()
++w.jobs.clear()
++c = w.app.test_client()
++JANE, MARY = "pocket:german/jane", "pocket:german/mary"
++
++# --- Seite, Link, noch nichts erzeugt
++html = c.get("/stimmen").get_data(as_text=True)
++check("Jane" in html and "Mary" in html and "/api/probe" in html and "/api/proben.zip" in html, "Studio-Seite zeigt Stimmen, Download und ZIP")
++check('class="play done"' not in html and 'class="done"' not in html, "anfangs ist nichts gruen")
++check("/stimmen" in c.get("/").get_data(as_text=True), "Link auf der Startseite")
++check(c.get("/api/proben.zip").status_code == 404, "ZIP ohne erzeugte Proben: 404")
++check(c.get("/api/probe-status").get_json()["done"] == [], "Status: noch nichts erzeugt")
++
++# --- Hoerprobe erzeugen, Zwischenspeicher, 64 kbit/s MP3
++check(c.get("/api/probe?voice=gibtesnicht").status_code == 400, "unbekannte Stimme wird abgelehnt")
++r = c.get(f"/api/probe?voice={JANE}")
++check(r.status_code == 200 and r.mimetype == "audio/mpeg" and len(r.data) > 100, "Hoerprobe liefert eine MP3")
++r.close()
++check(len(calls) == 1 and calls[0][0] == w.PROBE_TEXT and calls[0][1] == JANE and calls[0][3:] == ("mp3", 64),
++      "Standardtext, Stimme, MP3 mit 64 kbit/s")
++c.get(f"/api/probe?voice={JANE}").close()
++check(len(calls) == 1, "zweiter Abruf kommt aus dem Zwischenspeicher")
++check(c.get("/api/probe-status").get_json()["done"] == [JANE], "Status nennt die erzeugte Stimme")
++html = c.get("/stimmen").get_data(as_text=True)
++check(html.count('class="play done"') == 1 and 'class="done"' in html, "erzeugte Probe ist gruen markiert (genau eine)")
++check(c.get("/api/probe-status?text=Anderer Text").get_json()["done"] == [], "anderer Probetext: Status zeigt wieder nichts")
++c.get(f"/api/probe?voice={JANE}&text=Anderer Text zum Probieren").close()
++check(len(calls) == 2 and calls[1][0] == "Anderer Text zum Probieren", "eigener Probetext erzeugt eine neue Probe")
++c.get(f"/api/probe?voice={JANE}&text=" + "x" * 500).close()
++check(len(calls[2][0]) == 300, "Probetext wird auf 300 Zeichen begrenzt")
++
++# --- Download und ZIP
++r = c.get(f"/api/probe?voice={JANE}&download=1")
++cd = r.headers.get("Content-Disposition", "")
++check(r.status_code == 200 and "attachment" in cd and ".mp3" in cd and len(calls) == 3, f"Einzel-Download als MP3 ({cd})")
++r.close()
++c.get(f"/api/probe?voice={MARY}").close()
++z = c.get("/api/proben.zip")
++names = zipfile.ZipFile(io.BytesIO(z.data)).namelist()
++check(z.status_code == 200 and z.mimetype == "application/zip" and len(names) == 2 and all(n.endswith(".mp3") for n in names)
++      and any("Jane" in n for n in names) and any("Mary" in n for n in names), f"ZIP enthaelt beide erzeugten Proben: {names}")
++check(len(zipfile.ZipFile(io.BytesIO(c.get("/api/proben.zip?text=Anderer Text zum Probieren").data)).namelist()) == 1,
++      "ZIP gilt fuer den gewaehlten Probetext")
++
++# --- Woerterbuch aendert die Probe
++w.LEX_FILE.write_text("Mauer = Wand\n", encoding="utf-8")
++n = len(calls)
++c.get(f"/api/probe?voice={JANE}").close()
++check(len(calls) == n + 1 and calls[-1][2] == [("Mauer", "Wand")], "geaendertes Woerterbuch erzeugt neue Probe")
++w.LEX_FILE.unlink()
++
++# --- gesperrt waehrend eines Auftrags
++w.PROBE_DIR  # noqa: B018
++for p in w.PROBE_DIR.glob("*.mp3"):
++    p.unlink()
++n = len(calls)
++w.jobs["x"] = {"status": "läuft"}
++r = c.get(f"/api/probe?voice={MARY}")
++check(r.status_code == 409 and "Auftrag" in r.get_json()["error"] and len(calls) == n, "waehrend eines Auftrags gesperrt")
++w.jobs.clear()
++c.get(f"/api/probe?voice={MARY}").close()
++w.jobs["x"] = {"status": "läuft"}
++r = c.get(f"/api/probe?voice={MARY}")
++check(r.status_code == 200, "bereits gespeicherte Proben bleiben abspielbar")
++r.close()
++w.jobs.clear()
++
++# --- Fehler der Engine
++def broken(*a, **k):
++    raise RuntimeError("Modell kaputt")
++
++
++core.render_audio = broken
++r = c.get(f"/api/probe?voice={JANE}&text=frischer Text")
++check(r.status_code == 500 and "Modell kaputt" in r.get_json()["error"], "Engine-Fehler kommt als Meldung an")
++core.render_audio = fake_render
++
++# --- Bewertung 1 bis 5
++check(not w.FAV_FILE.exists() and not w.voice_groups()[0][0].startswith("❤"), "anfangs keine Gruppe 'Bewertete Stimmen'")
++r = c.post("/api/bewertung", data={"voice": MARY, "rating": "2"})
++check(r.status_code == 200 and r.get_json()["ratings"] == {MARY: 2}, "Bewertung 2 speichern")
++c.post("/api/bewertung", data={"voice": JANE, "rating": "5"})
++c.post("/api/bewertung", data={"voice": "de_DE-test-low", "rating": "4"})
++g = w.voice_groups()
++check(g[0][0].startswith("❤") and [v for v, _ in g[0][1]] == [JANE, "de_DE-test-low", MARY], "Auswahl: beste Bewertung zuerst")
++check(g[0][1][0][1].startswith("♥♥♥♥♥ ") and g[0][1][2][1].startswith("♥♥ "), "Auswahl zeigt die Herzen vor dem Namen")
++html = c.get("/stimmen").get_data(as_text=True)
++check('data-rating="5"' in html and 'data-rating="4"' in html and 'data-rating="2"' in html, "Studio kennt die Bewertungen")
++check(html.count('class="h on"') == 11, f"Herzen sind gefuellt (5+4+2 = 11): {html.count('class=' + chr(34) + 'h on' + chr(34))}")
++c.post("/api/bewertung", data={"voice": MARY, "rating": "0"})
++check(MARY not in w.load_ratings(), "Bewertung 0 nimmt sie zurueck")
++for bad in ("6", "-1", "x", ""):
++    check(c.post("/api/bewertung", data={"voice": JANE, "rating": bad}).status_code == 400 and w.load_ratings()[JANE] == 5,
++          f"ungueltige Bewertung {bad!r} abgelehnt")
++check(c.post("/api/bewertung", data={"voice": "unbekannt", "rating": "3"}).status_code == 400, "unbekannte Stimme abgelehnt")
++w.FAV_FILE.write_text('["pocket:german/jane"]', encoding="utf-8")
++check(w.load_ratings() == {JANE: 3}, "alte Favoritenliste zaehlt als 3 Herzen")
++w.FAV_FILE.write_text("kaputt{", encoding="utf-8")
++check(w.load_ratings() == {}, "kaputte Datei wird ignoriert")
++w.FAV_FILE.write_text('{"pocket:german/entfernt": 5}', encoding="utf-8")
++check(not w.voice_groups()[0][0].startswith("❤"), "nicht mehr vorhandene bewertete Stimmen werden nicht angezeigt")
++finish()
+diff --git a/tools/bump-version.sh b/tools/bump-version.sh
+index c34276a..1d973da 100755
+--- a/tools/bump-version.sh
++++ b/tools/bump-version.sh
+@@ -15,11 +15,13 @@ sed -i "0,/^# PDF zu Hörbuch (pdf2mp3) – Version $OLD/s//# PDF zu Hörbuch (p
+ python3 - "$NEW" <<'PY'
+ import sys, re
+ new = sys.argv[1]
+-def prepend(path, marker, block):
++import re
++def prepend(path, pattern, block):
++    # vor dem ersten Versionseintrag einsetzen (Zeilenanfang), nicht vor irgendeinem "**" mitten im Text
+     s = open(path, encoding="utf-8").read()
+-    i = s.index(marker)
++    i = re.search(pattern, s, re.M).start()
+     open(path, "w", encoding="utf-8").write(s[:i] + block + s[i:])
+-prepend("CHANGELOG.md", "## ", f"## {new}\n- TODO: describe the changes\n\n")
+-prepend("CHANGELOG.de.md", "**", f"**{new}** – TODO: Änderungen beschreiben\n\n")
++prepend("CHANGELOG.md", r"^## ", f"## {new}\n- TODO: describe the changes\n\n")
++prepend("CHANGELOG.de.md", r"^\*\*\d", f"**{new}** – TODO: Änderungen beschreiben\n\n")
+ PY
+ echo "Version $OLD -> $NEW gesetzt. Bitte die TODO-Eintraege in CHANGELOG.md und CHANGELOG.de.md ausfuellen und 'bash tests/run_all.sh' ausfuehren."
+diff --git a/tools/make-release.sh b/tools/make-release.sh
+index 720d18e..85f300c 100755
+--- a/tools/make-release.sh
++++ b/tools/make-release.sh
+@@ -11,8 +11,8 @@ if [ "$V_CORE" != "$V_WEB" ] || [ "$V_CORE" != "$V_INST" ]; then
+ fi
+ command -v zip >/dev/null || { echo "Bitte 'zip' installieren (sudo apt install zip)" >&2; exit 1; }
+ OUT="dist/pdf2mp3-$V_CORE.zip"; STAGE="$(mktemp -d)"
+-FILES="pdf2mp3.py webui.py install-pdf2mp3.sh uninstall-pdf2mp3.sh README.md README.de.md CHANGELOG.md CHANGELOG.de.md LICENSE THIRD_PARTY.md SECURITY.md tools/pdf2mp3-monitor.sh"
+-mkdir -p "$STAGE/pdf2mp3/tools" dist
++FILES="pdf2mp3.py webui.py lexika/de.txt constraints-pocket.txt install-pdf2mp3.sh uninstall-pdf2mp3.sh README.md README.de.md CHANGELOG.md CHANGELOG.de.md LICENSE THIRD_PARTY.md SECURITY.md tools/pdf2mp3-monitor.sh"
++mkdir -p "$STAGE/pdf2mp3/tools" "$STAGE/pdf2mp3/lexika" dist
+ for f in $FILES; do cp "$f" "$STAGE/pdf2mp3/$f"; done
+ chmod +x "$STAGE/pdf2mp3/"*.sh "$STAGE/pdf2mp3/tools/"*.sh
+ rm -f "$OUT"; (cd "$STAGE" && zip -qr "$OLDPWD/$OUT" pdf2mp3)
+diff --git a/tools/pocket-benchmark.py b/tools/pocket-benchmark.py
+new file mode 100755
+index 0000000..a3bcc7a
+--- /dev/null
++++ b/tools/pocket-benchmark.py
+@@ -0,0 +1,207 @@
++#!/usr/bin/env python3
++"""Misst, wie schnell Pocket TTS auf diesem Rechner spricht (Echtzeitfaktor, Rechenzeit je 1000 Woerter,
++Kernauslastung, Speicher, Swap, Temperatur/Takt auf dem Raspberry Pi).
++
++Aufruf mit der Python-Umgebung von Pocket TTS, ohne Administratorrechte:
++    /opt/tts/venv-pocket/bin/python tools/pocket-benchmark.py
++    /opt/tts/venv-pocket/bin/python tools/pocket-benchmark.py --threads 1,2,3,4 --words 150 --voice jane
++Optionen:
++    --threads   Liste der Rechen-Threads, z. B. 1,2,3,4 (Standard: "auto" = Voreinstellung von PyTorch)
++    --words     Wortzahl je Messung (Standard 120; mehr = genauer, dauert laenger)
++    --voice     Stimme (Standard jane), --language Sprachmodell (Standard german)
++    --repeats   Wiederholungen je Einstellung (Standard 1; die Zufallsanteile der Stimme schwanken etwas)
++    --json DATEI  Ergebnisse zusaetzlich als JSON speichern
++Wichtig: Messung nur, wenn gerade kein Auftrag laeuft, sonst verfaelscht der die Werte. Der Dienst darf laufen.
++"""
++import argparse
++import json
++import os
++import re
++import resource
++import shutil
++import subprocess
++import sys
++import threading
++import time
++
++TEXT = ("Es war einmal ein kleines Dorf am Rande eines grossen Waldes. Die Menschen dort lebten einfach und zufrieden, "
++        "und jeden Morgen gingen die Kinder zur Schule. Am Abend sassen alle zusammen am Feuer und erzaehlten sich "
++        "Geschichten aus alter Zeit. Im Jahr 1989 aenderte sich vieles, doch das Dorf blieb in seinem Herzen "
++        "immer dasselbe. Wer genau hinhoerte, konnte im Wind noch die Stimmen der Vorfahren vernehmen.")
++
++
++def sentences(words: int):
++    """Beispieltext in Saetzen, bis die gewuenschte Wortzahl erreicht ist."""
++    parts = [s.strip() for s in re.split(r"(?<=[.!?])\s+", TEXT) if s.strip()]
++    out, n, i = [], 0, 0
++    while n < words:
++        s = parts[i % len(parts)]
++        out.append(s)
++        n += len(s.split())
++        i += 1
++    return out, n
++
++
++def cpu_times():
++    """Pro Kern (busy, gesamt) aus /proc/stat; ohne Linux leer."""
++    try:
++        res = []
++        for line in open("/proc/stat"):
++            if re.match(r"cpu\d+ ", line):
++                v = [int(x) for x in line.split()[1:]]
++                idle = v[3] + (v[4] if len(v) > 4 else 0)
++                res.append((sum(v[:8]) - idle, sum(v[:8])))
++        return res
++    except OSError:
++        return []
++
++
++def swap_used_mb():
++    try:
++        m = dict((l.split(":")[0], int(l.split()[1])) for l in open("/proc/meminfo") if ":" in l)
++        return (m["SwapTotal"] - m["SwapFree"]) / 1024
++    except (OSError, KeyError, ValueError):
++        return None
++
++
++def vc(*args):
++    exe = shutil.which("vcgencmd")
++    if not exe:
++        return None
++    try:
++        return subprocess.run([exe, *args], capture_output=True, text=True, timeout=5).stdout.strip()
++    except Exception:  # noqa: BLE001
++        return None
++
++
++def temp_and_clock():
++    t, c, th = vc("measure_temp"), vc("measure_clock", "arm"), vc("get_throttled")
++    out = {}
++    if t:
++        m = re.search(r"([\d.]+)", t)
++        out["temp_c"] = float(m.group(1)) if m else None
++    if c and "=" in c:
++        out["arm_mhz"] = round(int(c.split("=")[1]) / 1e6)
++    if th and "=" in th:
++        out["throttled"] = th.split("=")[1]
++    return out
++
++
++class Sampler(threading.Thread):
++    """Misst waehrend der Berechnung alle 0,5 s die Auslastung jedes Kerns (nur Linux)."""
++
++    def __init__(self):
++        super().__init__(daemon=True)
++        self.stop = threading.Event()
++        self.rows = []
++        self.max_clock = None
++
++    def run(self):
++        prev = cpu_times()
++        while not self.stop.wait(0.5):
++            cur = cpu_times()
++            if prev and len(cur) == len(prev):
++                self.rows.append([100.0 * (c[0] - p[0]) / max(c[1] - p[1], 1) for p, c in zip(prev, cur)])
++            prev = cur
++            tc = temp_and_clock()
++            if tc.get("arm_mhz") and (self.max_clock is None or tc["arm_mhz"] > self.max_clock):
++                self.max_clock = tc["arm_mhz"]
++
++    def per_core(self):
++        if not self.rows:
++            return []
++        return [sum(r[i] for r in self.rows) / len(self.rows) for i in range(len(self.rows[0]))]
++
++
++def audio_seconds(audio, sample_rate):
++    n = audio.numel() if hasattr(audio, "numel") else len(audio)
++    return n / float(sample_rate)
++
++
++def main():
++    ap = argparse.ArgumentParser(description="Pocket TTS auf diesem Rechner messen")
++    ap.add_argument("--threads", default="auto")
++    ap.add_argument("--words", type=int, default=120)
++    ap.add_argument("--voice", default="jane")
++    ap.add_argument("--language", default="german")
++    ap.add_argument("--repeats", type=int, default=1)
++    ap.add_argument("--json")
++    args = ap.parse_args()
++
++    try:
++        from pocket_tts import TTSModel
++    except ImportError:
++        sys.exit("pocket_tts nicht gefunden. Mit der Python-Umgebung von Pocket TTS starten, z. B. /opt/tts/venv-pocket/bin/python")
++    try:
++        import torch
++    except ImportError:
++        torch = None
++
++    print(f"System: {os.uname().sysname} {os.uname().machine}, Kerne: {os.cpu_count()}, "
++          f"PyTorch: {torch.__version__ if torch else 'nicht vorhanden'}")
++    if torch:
++        print(f"Standard-Threads von PyTorch: {torch.get_num_threads()}")
++    t0 = time.monotonic()
++    model = TTSModel.load_model(language=args.language)
++    state = model.get_state_for_audio_prompt(args.voice)
++    print(f"Modell geladen in {time.monotonic() - t0:.1f} s (Stimme {args.voice}, Sprache {args.language})")
++    sr = model.sample_rate
++    sents, nwords = sentences(args.words)
++    model.generate_audio(state, sents[0])      # Aufwaermen (erste Berechnung ist langsamer)
++
++    settings = [None] if args.threads == "auto" else [int(x) for x in args.threads.split(",") if x.strip()]
++    if settings != [None] and torch is None:
++        print("Hinweis: PyTorch fehlt, die Thread-Zahl laesst sich nicht einstellen.")
++        settings = [None]
++    results = []
++    for n in settings:
++        for rep in range(args.repeats):
++            if n and torch:
++                torch.set_num_threads(n)
++            before, swap0 = temp_and_clock(), swap_used_mb()
++            smp = Sampler()
++            smp.start()
++            w0, c0 = time.monotonic(), time.process_time()
++            audio_s = 0.0
++            for s in sents:
++                audio_s += audio_seconds(model.generate_audio(state, s), sr)
++            wall, cpu = time.monotonic() - w0, time.process_time() - c0
++            smp.stop.set()
++            smp.join(timeout=2)
++            after, swap1 = temp_and_clock(), swap_used_mb()
++            peak_mb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / (1024 if sys.platform != "darwin" else 1024 * 1024)
++            res = {
++                "threads": n if n else (torch.get_num_threads() if torch else None),
++                "words": nwords, "wall_s": round(wall, 2), "audio_s": round(audio_s, 2),
++                "rtf": round(wall / audio_s, 3) if audio_s else None,
++                "min_per_1000_words": round(wall / nwords * 1000 / 60, 2),
++                "cores_used": round(cpu / wall, 2) if wall else None,
++                "per_core_percent": [round(x) for x in smp.per_core()],
++                "peak_ram_mb": round(peak_mb), "swap_change_mb": None if swap0 is None else round(swap1 - swap0),
++                "temp_before": before.get("temp_c"), "temp_after": after.get("temp_c"),
++                "max_arm_mhz": smp.max_clock, "throttled_after": after.get("throttled"),
++            }
++            results.append(res)
++
++    print()
++    print("Threads | Wörter | Rechenzeit | Hörbuch | Echtzeitfaktor | Min./1000 Wörter | Kerne genutzt | Spitzen-RAM | Swap Δ | Temp. | Takt")
++    for r in results:
++        temp = f"{r['temp_before']}→{r['temp_after']} °C" if r["temp_after"] is not None else "-"
++        print(f"{r['threads']!s:>7} | {r['words']:>6} | {r['wall_s']:>8.1f} s | {r['audio_s']:>5.1f} s | {r['rtf']:>14} | "
++              f"{r['min_per_1000_words']:>16} | {r['cores_used']:>13} | {r['peak_ram_mb']:>6} MB | "
++              f"{r['swap_change_mb'] if r['swap_change_mb'] is not None else '-':>6} | {temp} | {r['max_arm_mhz'] or '-'}")
++        if r["per_core_percent"]:
++            print(f"        Auslastung je Kern (Durchschnitt): {r['per_core_percent']} %")
++        if r["throttled_after"] not in (None, "0x0"):
++            print(f"        ACHTUNG: get_throttled = {r['throttled_after']} (Drosselung oder Unterspannung, siehe docs/PERFORMANCE.md)")
++    print()
++    print("Echtzeitfaktor = Rechenzeit / Länge des Hörbuchs. Unter 1,0 ist schneller als Echtzeit; 2,0 heißt: "
++          "eine Minute Hörbuch braucht zwei Minuten Rechnen.")
++    if args.json:
++        with open(args.json, "w", encoding="utf-8") as f:
++            json.dump(results, f, ensure_ascii=False, indent=1)
++        print("Ergebnisse gespeichert in", args.json)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/webui.py b/webui.py
+index cdc6b86..bdab276 100644
+--- a/webui.py
++++ b/webui.py
+@@ -12,6 +12,8 @@ Dann im Browser: http://<ip-des-pi>:8080
+ Optional mit Passwort (Benutzername egal):
+     WEB_PASSWORD=geheim ~/piper-env/bin/python webui.py
+ """
++import hashlib
++import io
+ import html
+ import fcntl
+ import json
+@@ -64,6 +66,10 @@ DATA = Path(os.environ.get("PDF2MP3_DATA", Path.home() / "pdf2mp3-data"))
+ UPLOADS = DATA / "uploads"
+ OUTPUTS = DATA / "outputs"
+ BG_DIR = DATA / "backgrounds"   # gespeicherte Hintergrundtoene
++LEX_FILE = DATA / "aussprache.txt"   # Aussprache-Woerterbuch des Benutzers
++SKIP_FILE = DATA / "nicht-vorlesen.txt"   # Texte, die nie vorgelesen werden (alle Buecher)
++PROBE_DIR = DATA / "probes"          # fertige Hoerproben der Stimmen (zwischengespeichert)
++FAV_FILE = DATA / "favoriten.json"   # mit Herz markierte Stimmen
+ TMP_DIR = DATA / "tmp"
+ for d in (UPLOADS, OUTPUTS, BG_DIR):
+     d.mkdir(parents=True, exist_ok=True)
+@@ -332,6 +338,428 @@ def load_playlists() -> dict:
+     return {str(k): [t for t in v if isinstance(t, str)] for k, v in d.items() if isinstance(v, list)}
+ 
+ 
++LEX_LANGS = [("", "Alle Sprachen"), ("de", "Deutsch"), ("en", "Englisch"), ("fr", "Französisch"),
++             ("es", "Spanisch"), ("ru", "Russisch"), ("ar", "Arabisch"), ("zh", "Chinesisch"),
++             ("pt", "Portugiesisch"), ("it", "Italienisch"), ("nl", "Niederländisch")]
++
++
++def lex_file(lang: str) -> Path:
++    """Datei mit den eigenen Eintraegen: allgemein (alle Sprachen) oder je Sprache."""
++    return LEX_FILE.with_name(f"aussprache-{lang}.txt") if lang else LEX_FILE
++
++
++def _read_lex(path: Path) -> list:
++    try:
++        return core.parse_lexicon(path.read_text(encoding="utf-8"))
++    except OSError:
++        return []
++
++
++def skip_entries(job: dict = None) -> list:
++    """Alle Eintraege, die nicht vorgelesen werden: die allgemeine Liste plus die des einzelnen Auftrags."""
++    try:
++        general = SKIP_FILE.read_text(encoding="utf-8")
++    except OSError:
++        general = ""
++    return core.parse_skiplist(general) + core.parse_skiplist((job or {}).get("skip", ""))
++
++
++SKIP_HELP = """# Texte, die nie vorgelesen werden sollen (gilt für alle Bücher), ein Eintrag je Zeile.
++# Zeilen mit # am Anfang sind Kommentare. Groß-/Kleinschreibung ist egal, Zeilenumbrüche im Buch stören nicht.
++# Ein # mitten im Eintrag steht für eine beliebige Zahl, ein * für beliebigen Text innerhalb der Zeile.
++# Beispiele (ohne # davor eintragen):
++# Universitätsbibliothek Heidelberg
++# Seite # von #
++# Digitalisiert von *
++"""
++
++_SKIP_PAGE = """<!doctype html><html lang="de"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
++<title>Nicht vorlesen</title>
++<style>body{font-family:system-ui,sans-serif;max-width:46rem;margin:1rem auto;padding:0 1rem;line-height:1.45}
++textarea{width:100%;height:20rem;font:15px/1.4 ui-monospace,monospace;box-sizing:border-box}
++button{font-size:1.05rem;padding:.5rem 1.2rem}.ok{background:#e6f4ea;border:1px solid #2e7d32;padding:.4rem .6rem;border-radius:6px}
++small{color:#555}</style></head><body>
++<h1>Nicht vorlesen</h1>
++<p><a href="/">← zurück zur Startseite</a> · <a href="/aussprache">Aussprache-Wörterbuch</a></p>
++{% if saved %}<p class="ok">Gespeichert. Gilt für alle neu gestarteten Aufträge.</p>{% endif %}
++<p>Hier stehen Texte, die auf vielen Buchseiten wiederkehren und nicht mit vorgelesen werden sollen, zum Beispiel der Stempel
++einer Bibliothek oder eine Kopfzeile. Sie werden beim Einlesen aus dem Text entfernt. Die Original-Datei bleibt unverändert.
++Zusätzlich gibt es beim Hochladen ein Feld nur für das jeweilige Buch.</p>
++<form method="post" action="/nicht-vorlesen"><textarea name="text" spellcheck="false">{{ text }}</textarea>
++<p><button type="submit">Speichern</button></p></form>
++<p><small>So schreibst du einen Eintrag: Den Text einfach abtippen, wie er im Buch steht. Leerzeichen passen auch auf Zeilenumbrüche.
++<code>#</code> steht für eine Zahl (<code>Seite # von #</code>), <code>*</code> für beliebigen Text in derselben Zeile
++(<code>Digitalisiert von *</code>). Es werden ganze Wörter gesucht. Einträge unter 3 Zeichen werden ignoriert, damit nicht
++versehentlich ganze Wörter verschwinden. Die Liste gilt für neu gestartete Aufträge, nicht rückwirkend für fertige Bücher.</small></p>
++</body></html>"""
++
++
++@app.get("/nicht-vorlesen")
++def skip_page():
++    try:
++        text = SKIP_FILE.read_text(encoding="utf-8")
++    except OSError:
++        text = SKIP_HELP
++    return render_template_string(_SKIP_PAGE, text=text, saved=request.args.get("ok") == "1")
++
++
++@app.post("/nicht-vorlesen")
++def skip_save():
++    text = (request.form.get("text") or "").replace("\r\n", "\n")[:200_000]
++    SKIP_FILE.parent.mkdir(parents=True, exist_ok=True)
++    SKIP_FILE.write_text(text, encoding="utf-8")
++    return redirect("/nicht-vorlesen?ok=1")
++
++
++def load_lexicon(lang: str = "") -> list:
++    """Eigene Eintraege fuer eine Sprache: erst die allgemeinen, darueber die der Sprache (spaeter = wichtiger).
++    Die mitgelieferte Standardbibliothek der Sprache liegt darunter (core.default_library)."""
++    return _read_lex(LEX_FILE) + (_read_lex(lex_file(lang)) if lang else [])
++
++
++LEX_HELP = """# Aussprache-Wörterbuch: eine Zeile je Eintrag, links so wie im Buch, rechts so wie es gesprochen werden soll.
++# Zeilen mit # sind Kommentare. Es zählen ganze Wörter, Groß-/Kleinschreibung wird beachtet.
++# Eine leere rechte Seite entfernt den Text beim Vorlesen.
++# Beispiele (ohne # davor eintragen):
++# Goethe = Gö-te
++# EU = E U
++# 3D = drei D
++# Hbf = Hauptbahnhof
++"""
++
++_LEX_PAGE = """<!doctype html><html lang="de"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
++<title>Aussprache-Wörterbuch</title>
++<style>body{font-family:system-ui,sans-serif;max-width:46rem;margin:1rem auto;padding:0 1rem;line-height:1.45}
++textarea{width:100%;height:22rem;font:15px/1.4 ui-monospace,monospace;box-sizing:border-box}
++button,select{font-size:1.05rem;padding:.5rem 1.2rem}select{padding:.4rem}.ok{background:#e6f4ea;border:1px solid #2e7d32;padding:.4rem .6rem;border-radius:6px}
++small{color:#555}</style></head><body>
++<h1>Aussprache-Wörterbuch</h1>
++<p><a href="/">← zurück zur Startseite</a> · <a href="/stimmen">Stimmenstudio</a></p>
++{% if saved %}<p class="ok">Gespeichert. Gilt für alle neu gestarteten oder fortgesetzten Aufträge.</p>{% endif %}
++<p>Hier legst du fest, wie bestimmte Wörter vorgelesen werden. Die Ersetzung geschieht erst beim Vorlesen, die PDF und der
++erkannte Text bleiben unverändert. Jede Sprache hat ihre eigene Liste, damit sie übersichtlich bleiben.</p>
++<form method="get" action="/aussprache"><label for="l">Sprache:</label>
++<select id="l" name="sprache" onchange="this.form.submit()">{% for code, name in langs %}<option value="{{ code }}"{{ ' selected' if code == lang }}>{{ name }}</option>{% endfor %}</select>
++<noscript><button type="submit">Anzeigen</button></noscript></form>
++<p><small>{% if lang %}Diese Einträge gelten nur für Stimmen dieser Sprache und stehen über den allgemeinen.{% else %}Diese Einträge gelten für alle Stimmen, unabhängig von der Sprache.{% endif %}
++{% if libsize %} Darunter liegt die mitgelieferte <a href="/aussprache/standard?sprache={{ lang }}">Standardbibliothek</a> mit {{ libsize }} Einträgen (eigene Einträge haben Vorrang).{% elif lang %} Für diese Sprache gibt es noch keine mitgelieferte Standardbibliothek.{% endif %}</small></p>
++<form method="post" action="/aussprache"><input type="hidden" name="sprache" value="{{ lang }}">
++<textarea name="text" spellcheck="false">{{ text }}</textarea>
++<p><button type="submit">Speichern</button></p></form>
++<p><small>Zahlen, Jahreszahlen, Daten, Uhrzeiten und Euro-Beträge schreibt Pocket TTS automatisch aus. Ein eigener Eintrag
++hier wird <em>vorher</em> angewendet und kann das übersteuern (z. B. „1848 = achtzehnhundertachtundvierzig“).</small></p>
++</body></html>"""
++
++
++def _lex_lang_arg(value) -> str:
++    return value if value in {c for c, _ in LEX_LANGS} else ""
++
++
++@app.get("/aussprache")
++def lexicon_page():
++    lang = _lex_lang_arg(request.args.get("sprache", ""))
++    try:
++        text = lex_file(lang).read_text(encoding="utf-8")
++    except OSError:
++        text = LEX_HELP
++    return render_template_string(_LEX_PAGE, text=text, saved=request.args.get("ok") == "1", lang=lang,
++                                  langs=LEX_LANGS, libsize=len(core.default_library(lang)))
++
++
++@app.post("/aussprache")
++def lexicon_save():
++    lang = _lex_lang_arg(request.form.get("sprache", ""))
++    text = (request.form.get("text") or "").replace("\r\n", "\n")[:200_000]
++    path = lex_file(lang)
++    path.parent.mkdir(parents=True, exist_ok=True)
++    path.write_text(text, encoding="utf-8")
++    return redirect(f"/aussprache?ok=1&sprache={lang}")
++
++
++@app.get("/aussprache/standard")
++def lexicon_default():
++    lang = _lex_lang_arg(request.args.get("sprache", ""))
++    path = core.LEXIKA_DIR / f"{lang}.txt"
++    if not lang or not path.is_file():
++        return Response("Für diese Sprache gibt es noch keine Standardbibliothek.", 404, mimetype="text/plain")
++    return Response(path.read_text(encoding="utf-8"), mimetype="text/plain; charset=utf-8")
++
++
++# ---------------------------------------------------------------------------
++#  Stimmenstudio: Hoerproben, Bewertung (1-5 Herzen) und Download
++# ---------------------------------------------------------------------------
++PROBE_TEXT = ("Guten Abend, liebe Hörerinnen und Hörer. "
++              "Im Jahr 1989 fiel die Mauer, und es war ein kalter Novemberabend.")
++PROBE_LOCK = threading.Lock()     # immer nur eine Hoerprobe gleichzeitig
++FAV_LOCK = threading.Lock()
++PROBE_KEEP = 200                  # so viele fertige Hoerproben bleiben gespeichert
++
++
++def load_ratings() -> dict:
++    """Bewertungen {Stimme: 1..5}. Die fruehere Favoritenliste (ohne Zahl) zaehlt als 3."""
++    try:
++        data = json.loads(FAV_FILE.read_text(encoding="utf-8"))
++    except (OSError, ValueError):
++        return {}
++    if isinstance(data, list):
++        return {v: 3 for v in data if isinstance(v, str)}
++    if isinstance(data, dict):
++        return {k: int(v) for k, v in data.items()
++                if isinstance(k, str) and isinstance(v, (int, float)) and 1 <= int(v) <= 5}
++    return {}
++
++
++def save_ratings(ratings: dict):
++    FAV_FILE.parent.mkdir(parents=True, exist_ok=True)
++    tmp = FAV_FILE.with_suffix(".tmp")
++    tmp.write_text(json.dumps(ratings, ensure_ascii=False), encoding="utf-8")
++    os.replace(tmp, FAV_FILE)
++
++
++def _voice_names() -> dict:
++    return {vid: name for _, items in _voice_groups_raw() for vid, name in items}
++
++
++def _known_voice(vid: str) -> bool:
++    return vid in _voice_names()
++
++
++def _probe_key(vid: str, text: str) -> str:
++    """Eine neue Probe entsteht, wenn sich Stimme, Text, Woerterbuch oder Programmversion aendert."""
++    lex = "".join(f"{k}={v}\n" for k, v in load_lexicon(core.voice_language(vid)))
++    return hashlib.sha1("\0".join((core.__version__, vid, text, lex)).encode("utf-8")).hexdigest()[:20]
++
++
++def probe_path(vid: str, text: str) -> Path:
++    return PROBE_DIR / f"{_probe_key(vid, text)}.mp3"
++
++
++def _probe_text_arg() -> str:
++    return (request.args.get("text") or PROBE_TEXT).strip()[:300] or PROBE_TEXT
++
++
++def _clean_filename(name: str) -> str:
++    return re.sub(r'[\\/:*?"<>|\r\n]+', "_", name).strip() or "Stimme"
++
++
++class ProbeBusy(Exception):
++    pass
++
++
++def make_probe(vid: str, text: str) -> Path:
++    """Hoerprobe als MP3 (64 kbit/s) erzeugen oder aus dem Zwischenspeicher holen."""
++    out = probe_path(vid, text)
++    if out.exists():
++        os.utime(out)
++        return out
++    if any(j.get("status") == "läuft" for j in jobs.values()):
++        raise ProbeBusy("Es läuft gerade ein Auftrag. Hörproben sind währenddessen gesperrt, "
++                        "damit dem Rechner nicht der Arbeitsspeicher ausgeht.")
++    if memory_tight():
++        raise ProbeBusy(f"Zu wenig freier Arbeitsspeicher ({mem_available_mb()} MB). Bitte später noch einmal versuchen.")
++    with PROBE_LOCK:
++        if out.exists():
++            return out
++        PROBE_DIR.mkdir(parents=True, exist_ok=True)
++        work = Path(tempfile.mkdtemp(prefix="probe-work-"))
++        outdir = Path(tempfile.mkdtemp(prefix="probe-out-"))
++        model = core.open_voice(vid)
++        try:
++            files, _ = core.render_audio([(text, None)], model, work, outdir, "Hörprobe", fmt="mp3", kbps=64,
++                                         voice_id=vid, lexicon=load_lexicon(core.voice_language(vid)))
++            mp3 = next((f for f in files if str(f).lower().endswith(".mp3")), None)
++            if mp3 is None:
++                raise RuntimeError("Die Hörprobe konnte nicht erzeugt werden.")
++            shutil.move(str(mp3), out)
++        finally:
++            getattr(model, "close", lambda: None)()
++            shutil.rmtree(work, ignore_errors=True)
++            shutil.rmtree(outdir, ignore_errors=True)
++        old = sorted(PROBE_DIR.glob("*.mp3"), key=lambda p: p.stat().st_mtime, reverse=True)[PROBE_KEEP:]
++        for p in old:
++            p.unlink(missing_ok=True)
++    return out
++
++
++@app.get("/api/probe")
++def api_probe():
++    vid = request.args.get("voice", "")
++    text = _probe_text_arg()
++    names = _voice_names()
++    if vid not in names:
++        return jsonify(error="Unbekannte Stimme."), 400
++    try:
++        path = make_probe(vid, text)
++    except ProbeBusy as e:
++        return jsonify(error=str(e)), 409
++    except Exception as e:  # Engine-Fehler verstaendlich zurueckgeben
++        return jsonify(error=f"Hörprobe fehlgeschlagen: {e}"), 500
++    if request.args.get("download") == "1":
++        return send_file(path, mimetype="audio/mpeg", as_attachment=True,
++                         download_name=_clean_filename(f"Hörprobe - {names[vid]}") + ".mp3")
++    return send_file(path, mimetype="audio/mpeg", max_age=0)
++
++
++@app.get("/api/probe-status")
++def api_probe_status():
++    text = _probe_text_arg()
++    return jsonify(done=[v for v in _voice_names() if probe_path(v, text).exists()])
++
++
++@app.get("/api/proben.zip")
++def api_proben_zip():
++    """Alle schon erzeugten Hoerproben zum aktuellen Text als ZIP (MP3-Dateien, benannt nach der Stimme)."""
++    text = _probe_text_arg()
++    buf, used, count = io.BytesIO(), set(), 0
++    with zipfile.ZipFile(buf, "w", zipfile.ZIP_STORED) as z:
++        for vid, name in _voice_names().items():
++            p = probe_path(vid, text)
++            if not p.exists():
++                continue
++            fn, n = _clean_filename(f"Hörprobe - {name}"), 1
++            while fn in used:
++                n += 1
++                fn = _clean_filename(f"Hörprobe - {name}") + f" ({n})"
++            used.add(fn)
++            z.write(p, fn + ".mp3")
++            count += 1
++    if not count:
++        return jsonify(error="Es wurden noch keine Hörproben zu diesem Text erzeugt."), 404
++    buf.seek(0)
++    return send_file(buf, mimetype="application/zip", as_attachment=True, download_name="Hörproben.zip")
++
++
++@app.post("/api/bewertung")
++def api_bewertung():
++    vid = request.form.get("voice", "")
++    try:
++        rating = int(request.form.get("rating", "0"))
++    except ValueError:
++        rating = -1
++    if not _known_voice(vid) or not 0 <= rating <= 5:
++        return jsonify(error="Unbekannte Stimme oder ungültige Bewertung."), 400
++    with FAV_LOCK:
++        ratings = load_ratings()
++        if rating:
++            ratings[vid] = rating
++        else:
++            ratings.pop(vid, None)
++        save_ratings(ratings)
++    return jsonify(ratings=ratings)
++
++
++_STUDIO_PAGE = """<!doctype html><html lang="de"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
++<title>Stimmenstudio</title>
++<style>body{font-family:system-ui,sans-serif;max-width:52rem;margin:1rem auto;padding:0 1rem;line-height:1.4}
++h2{margin:1.4rem 0 .3rem;font-size:1.1rem}ul{list-style:none;padding:0;margin:0}
++li{display:flex;flex-wrap:wrap;align-items:center;gap:.4rem;padding:.35rem .3rem;border-bottom:1px solid #ddd}
++li.done{background:#f1f8f1}.name{flex:1 1 12rem;min-width:0;overflow-wrap:anywhere}
++button{font-size:1.1rem;min-width:2.6rem;padding:.3rem .6rem;cursor:pointer}
++.play.done{background:#2e7d32;color:#fff;border-color:#1b5e20}
++.h{background:none;border:0;color:#bbb;font-size:1.25rem;min-width:1.7rem;padding:.2rem}.h.on{color:#d81b60}
++.msg{font-size:.85rem;color:#a00;flex-basis:100%}textarea{width:100%;height:4.5rem;box-sizing:border-box}
++small{color:#555}.bar{display:flex;gap:.6rem;flex-wrap:wrap;align-items:center;margin:.6rem 0}</style></head><body>
++<h1>Stimmenstudio</h1>
++<p><a href="/">← zurück zur Startseite</a> · <a href="/aussprache">Aussprache-Wörterbuch</a></p>
++<p>▶ spielt eine kurze Hörprobe (grün = schon erzeugt), ein zweiter Klick (⏹) stoppt sie, die Herzen bewerten die Stimme von 1 bis 5 (noch einmal auf
++das gleiche Herz klicken nimmt die Bewertung zurück), ⬇ lädt die Probe als MP3 (64 kbit/s). Bewertete Stimmen stehen
++in der Stimmenauswahl ganz oben.</p>
++<label for="t">Probetext (leer lassen für den Standardtext):</label>
++<textarea id="t" maxlength="300" placeholder="{{ probe }}"></textarea>
++<div class="bar"><button type="button" id="sortbtn">Nach Bewertung sortieren</button>
++<a id="zip" href="#">Alle erzeugten Hörproben als ZIP laden</a></div>
++<p><small>Die erste Hörprobe einer Stimme kann dauern (das Modell muss geladen werden). Fertige Proben werden
++gespeichert. Während ein Auftrag läuft, sind neue Hörproben gesperrt. Bei Online-Stimmen geht der Probetext ins Internet.</small></p>
++{% for title, items in groups %}<h2>{{ title }}</h2><ul>
++{% for vid, name in items %}{% set r = ratings.get(vid, 0) %}<li data-v="{{ vid }}" data-i="{{ loop.index }}" data-rating="{{ r }}" class="{{ 'done' if vid in done }}">
++<button type="button" class="play{{ ' done' if vid in done }}" aria-label="Hörprobe abspielen oder stoppen" title="Hörprobe abspielen">▶</button>
++<span class="name">{{ name }}</span>
++<span class="hearts" role="group" aria-label="Bewertung">{% for n in range(1, 6) %}<button type="button" class="h{{ ' on' if n <= r }}" data-n="{{ n }}" aria-label="{{ n }} von 5">♥</button>{% endfor %}</span>
++<button type="button" class="dl" aria-label="Als MP3 herunterladen" title="Als MP3 herunterladen">⬇</button>
++<span class="msg"></span></li>
++{% endfor %}</ul>{% endfor %}
++<script>
++const $t = document.getElementById("t");
++const txt = () => $t.value.trim();
++const q = (vid, extra) => "/api/probe?voice=" + encodeURIComponent(vid) + (txt() ? "&text=" + encodeURIComponent(txt()) : "") + (extra || "");
++let cur = null;
++function mark(li, on) { li.classList.toggle("done", on); li.querySelector(".play").classList.toggle("done", on); }
++function setZip() { document.getElementById("zip").href = "/api/proben.zip" + (txt() ? "?text=" + encodeURIComponent(txt()) : ""); }
++async function status() {
++  setZip();
++  try {
++    const r = await fetch("/api/probe-status" + (txt() ? "?text=" + encodeURIComponent(txt()) : ""));
++    const d = (await r.json()).done;
++    document.querySelectorAll("li[data-v]").forEach(li => mark(li, d.includes(li.dataset.v)));
++  } catch (e) {}
++}
++let tm = null; $t.addEventListener("input", () => { clearTimeout(tm); tm = setTimeout(status, 500); }); setZip();
++async function generate(li, btn, signal) {   // Hörprobe erzeugen (oder aus dem Speicher holen); liefert die Antwort oder null
++  const msg = li.querySelector(".msg"); msg.textContent = "";
++  let old = null; if (btn) { old = btn.textContent; btn.disabled = true; btn.textContent = "…"; }
++  try {
++    const r = await fetch(q(li.dataset.v), {signal});
++    if (!r.ok) { let m = "Fehler"; try { m = (await r.json()).error; } catch (e) {} msg.textContent = m; return null; }
++    mark(li, true); return r;
++  } catch (e) { if (e.name !== "AbortError") msg.textContent = "Keine Verbindung."; return null; }
++  finally { if (btn) { btn.disabled = false; btn.textContent = old; } }
++}
++let curBtn = null, ctl = null;
++function stopAll() {                          // Wiedergabe oder Erzeugung abbrechen, Knopf zurücksetzen
++  if (ctl) { ctl.abort(); ctl = null; }
++  if (cur) { cur.pause(); cur = null; }
++  if (curBtn) { curBtn.textContent = "▶"; curBtn.title = "Hörprobe abspielen"; curBtn = null; }
++}
++document.addEventListener("click", async (ev) => {
++  const li = ev.target.closest("li[data-v]");
++  if (ev.target.id === "sortbtn") { sortRows(ev.target); return; }
++  if (!li) return;
++  const msg = li.querySelector(".msg");
++  if (ev.target.classList.contains("h")) {
++    const n = +ev.target.dataset.n, now = +li.dataset.rating, rating = (n === now) ? 0 : n;
++    const r = await fetch("/api/bewertung", {method: "POST", body: new URLSearchParams({voice: li.dataset.v, rating})});
++    if (!r.ok) { msg.textContent = "Konnte nicht gespeichert werden."; return; }
++    document.querySelectorAll('li[data-v="' + CSS.escape(li.dataset.v) + '"]').forEach(x => {
++      x.dataset.rating = rating; x.querySelectorAll(".h").forEach(h => h.classList.toggle("on", +h.dataset.n <= rating)); });
++  } else if (ev.target.classList.contains("play")) {
++    const b = ev.target;
++    if (curBtn === b) { stopAll(); return; }   // zweiter Klick auf denselben Knopf = Stopp (auch beim Laden)
++    stopAll();
++    curBtn = b; ctl = new AbortController(); b.textContent = "⏳"; b.title = "Abbrechen";
++    msg.textContent = "";
++    const r = await generate(li, null, ctl.signal);
++    if (curBtn !== b) return;                  // inzwischen gestoppt oder eine andere Probe gestartet
++    ctl = null;
++    if (!r) { b.textContent = "▶"; b.title = "Hörprobe abspielen"; curBtn = null; return; }
++    cur = new Audio(URL.createObjectURL(await r.blob()));
++    cur.onended = () => { if (curBtn === b) { b.textContent = "▶"; b.title = "Hörprobe abspielen"; curBtn = null; cur = null; } };
++    b.textContent = "⏹"; b.title = "Stopp";
++    cur.play().catch(() => { if (curBtn === b) stopAll(); });
++  } else if (ev.target.classList.contains("dl")) {
++    if (!li.classList.contains("done") && !(await generate(li, ev.target))) return;
++    location.href = q(li.dataset.v, "&download=1");
++  }
++});
++function sortRows(btn) {
++  const on = btn.dataset.on !== "1"; btn.dataset.on = on ? "1" : "0";
++  btn.textContent = on ? "Ursprüngliche Reihenfolge" : "Nach Bewertung sortieren";
++  document.querySelectorAll("ul").forEach(ul => {
++    const rows = [...ul.children];
++    rows.sort((a, b) => on ? (b.dataset.rating - a.dataset.rating) || (a.dataset.i - b.dataset.i) : a.dataset.i - b.dataset.i);
++    rows.forEach(r => ul.appendChild(r));
++  });
++}
++</script></body></html>"""
++
++
++@app.get("/stimmen")
++def studio_page():
++    names = _voice_names()
++    done = {v for v in names if probe_path(v, PROBE_TEXT).exists()}
++    return render_template_string(_STUDIO_PAGE, groups=_voice_groups_raw(), ratings=load_ratings(), done=done,
++                                  probe=PROBE_TEXT)
++
++
+ def save_playlists(pl: dict):
+     PL_FILE.write_text(json.dumps(pl, ensure_ascii=False, indent=1), encoding="utf-8")
+ 
+@@ -354,6 +782,9 @@ def settings_text(job: dict) -> str:
+             parts.append("Seiten: " + job["pages"])
+     if not job.get("reread_of"):
+         parts.append("Textprüfung: " + ("an" if job.get("check", "on") == "on" else "aus"))
++        n_skip = len(skip_entries(job))
++        if n_skip:
++            parts.append(f"Nicht vorlesen: {n_skip} " + ("Eintrag" if n_skip == 1 else "Einträge"))
+     parts.append("Hintergrund: " + (f"{job['bgdesc']}, {job['bgvol']} % Lautstärke" if job.get("bg") else "keiner"))
+     return " · ".join(parts)
+ 
+@@ -620,6 +1051,17 @@ def voices():
+ 
+ 
+ def voice_groups():
++    """Auswahlliste; bewertete Stimmen (Herzen) stehen ganz oben, die besten zuerst."""
++    groups = _voice_groups_raw()
++    names = {vid: name for _, items in groups for vid, name in items}
++    rated = sorted(((v, r) for v, r in load_ratings().items() if v in names),
++                   key=lambda x: (-x[1], names[x[0]].lower()))
++    if rated:
++        groups = [("❤️ Bewertete Stimmen", [(v, "♥" * r + " " + names[v]) for v, r in rated])] + groups
++    return groups
++
++
++def _voice_groups_raw():
+     """Fuer die Auswahl: [(Sprachname, [(ID, Anzeigename), ...]), ...]; Deutsch zuerst."""
+     groups = {}
+     for vid in core.find_voices():
+@@ -638,11 +1080,12 @@ def voice_groups():
+     titles = {"edge": "Microsoft Edge (ONLINE – Text geht ins Internet)",
+               "azure": "Microsoft Azure (ONLINE – Text geht ins Internet)",
+               "gtts": "Google (ONLINE – Text geht ins Internet)",
+-              "coqui": "Coqui (offline, rechenintensiv)", "hf": "Hugging Face (offline, rechenintensiv)"}
++              "coqui": "Coqui (offline, rechenintensiv)", "hf": "Hugging Face (offline, rechenintensiv)",
++              "pocket": "Pocket TTS (offline, KI-Stimmen; Lizenz je Stimme: Jean nur nicht-kommerziell)"}
+     extra = {}
+     for vid, name in core.backend_voices().items():
+         extra.setdefault(core.split_voice(vid)[0], []).append((vid, name))
+-    for be in ("edge", "azure", "gtts", "coqui", "hf"):
++    for be in ("edge", "azure", "gtts", "coqui", "hf", "pocket"):
+         if be in extra:
+             items = extra[be]
+             if be in ("edge", "azure"):  # deutsche Stimmen zuerst
+@@ -729,6 +1172,7 @@ def process(job_id: str, job: dict):
+ 
+     def get_text(path, path_ext):
+         raw = core.read_document(path, path_ext, pages, cancel)
++        raw = core.strip_unwanted(raw, skip_entries(job))   # Stempel, Kopfzeilen ... entfernen
+         return core.clean_text(core.mark_headings(raw))  # Marken immer setzen: spaeter ggf. Kapitelteilung
+ 
+     def garbled_message(text):
+@@ -940,7 +1384,8 @@ def _render_job(job_id: str, job: dict, chunks):
+         speed=job["speed"], fmt=job["fmt"], kbps=job["kbps"], split=split,
+         bg=bgs or None, bgvol=job["bgvol"], album=stem_of(job["name"]),
+         voice_id=job["voice"], progress=progress, should_cancel=cancel, on_file=on_file,
+-        cache=True, resume=res, should_pause=lambda: is_paused(job), before_step=memory_gate(job))
++        cache=True, resume=res, should_pause=lambda: is_paused(job), before_step=memory_gate(job),
++        lexicon=load_lexicon(core.voice_language(job["voice"])))
+ 
+     names = [p.name for p in files]
+     note = " ".join(x for x in (job.get("base_note", ""), note) if x)
+@@ -1247,6 +1692,10 @@ PAGE = """
+   <option value="on">An (empfohlen)</option>
+   <option value="off">Aus (trotzdem vorlesen)</option>
+  </select>
++ <label>Nicht vorlesen (optional) <small>Texte, die sich auf den Seiten wiederholen, z. B. Stempel. Je Zeile ein Eintrag;
++  <code>#</code> = Zahl, <code>*</code> = beliebiger Text. Gilt nur für dieses Buch, die Liste für alle Bücher steht
++  unter <a href="/nicht-vorlesen">Nicht vorlesen</a>.</small></label>
++ <textarea name="skip" rows="3" maxlength="5000" placeholder="Universitätsbibliothek Heidelberg&#10;Seite # von #" style="width:100%;box-sizing:border-box"></textarea>
+ 
+  <fieldset>
+   <legend>Hintergrundton (optional)</legend>
+@@ -1270,10 +1719,10 @@ PAGE = """
+   </div>
+   <label>Neue Dateien hochladen <small>(mp3, wav, mp4 …, mehrere möglich, werden gespeichert und hinten angehängt)</small></label>
+   <input type="file" name="bgfile" multiple accept="audio/*,video/mp4,video/webm">
+-  <label>Lautstärke des Hintergrunds: <span id="bgv">50 %</span></label>
+-  <input type="range" name="bgvol" min="5" max="100" step="5" value="50" style="width:100%"
++  <label>Lautstärke des Hintergrunds: <span id="bgv">5 %</span></label>
++  <input type="range" name="bgvol" min="5" max="100" step="5" value="5" style="width:100%"
+          oninput="document.getElementById('bgv').textContent=this.value+' %'">
+-  <small>Die Stimme bleibt bei 100 %. Für Musik oder Geräusche sind 15–30 % meist angenehmer.</small>
++  <small>Die Stimme bleibt bei 100 %. Standard 5 %: die Musik läuft ganz leise im Hintergrund.</small>
+   {% if bgs %}
+   <p><small>Gespeichert:
+    {% for b in bgs %}{{ b }} <a href="#" data-name="{{ b }}" onclick="delBg(this.dataset.name);return false">löschen</a>{% if not loop.last %} · {% endif %}{% endfor %}
+@@ -1321,7 +1770,7 @@ PAGE = """
+ <h2>Aufträge</h2>
+ <p><small id="info"></small> <label class="bulk" title="Mehrere Aufträge gleichzeitig bearbeiten (Online-Stimmen neben einem lokalen Auftrag). Nur für schnelle Rechner mit viel Arbeitsspeicher; auf schwachen Geräten kann der Rechner dadurch sehr zäh werden."><input type="checkbox" id="parallelbox" onchange="setParallel(this.checked)" style="width:auto"> Parallel arbeiten (nur für schnelle Rechner)</label> <button class="bulk" id="pauseallbtn" onclick="pauseAll()" title="Alle laufenden Aufträge anhalten, damit die CPU frei wird">Alle pausieren (Notbremse)</button> <button class="bulk" id="orphbtn" hidden onclick="cleanOrphans()" title="Daten ohne zugehörigen Auftrag in der Liste">Verwaiste Reste löschen</button> <button class="bulk" onclick="delAll()">Alle fertigen löschen (fortsetzbare bleiben)</button></p>
+ <div id="jobs"></div>
+-<hr><p><small><a href="/alt">Klassische Ansicht für alte Geräte</a> (ohne JavaScript) · PDF zu Hörbuch (pdf2mp3) {{ version }} · freie Software (MIT-Lizenz) · entwickelt mit KI-Unterstützung (Claude, Anthropic) · Sprachausgabe mit Piper</small></p>
++<hr><p><small><a href="/stimmen">Stimmenstudio</a> · <a href="/nicht-vorlesen">Nicht vorlesen</a> · <a href="/aussprache">Aussprache-Wörterbuch</a> · <a href="/alt">Klassische Ansicht für alte Geräte</a> (ohne JavaScript) · PDF zu Hörbuch (pdf2mp3) {{ version }} · freie Software (MIT-Lizenz) · entwickelt mit KI-Unterstützung (Claude, Anthropic) · Sprachausgabe mit Piper</small></p>
+ <script>
+ function el(tag, cls, text){
+   const e = document.createElement(tag);
+@@ -1932,7 +2381,7 @@ def _alt_bg_hidden(job: dict) -> str:
+         return '<input type="hidden" name="bgmode" value="none">'
+     return ('<input type="hidden" name="bgmode" value="pick">'
+             + "".join(f'<input type="hidden" name="bg" value="{e(b)}">' for b in bg)
+-            + f'<input type="hidden" name="bgvol" value="{int(job.get("bgvol") or 50)}">')
++            + f'<input type="hidden" name="bgvol" value="{int(job.get("bgvol") or 5)}">')
+ 
+ 
+ @app.get("/alt")
+@@ -2264,9 +2713,9 @@ def upload():
+         bgdesc = (f"„{bg_names[0]}“ im Loop" if len(bg_names) == 1 else
+                   f"{len(bg_names)} Stücke nacheinander im Loop ({', '.join(bg_names)})")
+     try:
+-        bgvol = max(1, min(100, int(request.form.get("bgvol", "50"))))
++        bgvol = max(1, min(100, int(request.form.get("bgvol", "5"))))
+     except ValueError:
+-        bgvol = 50
++        bgvol = 5
+ 
+     # Ausgabe-Einstellungen (nur erlaubte Werte)
+     fmt = _choice(request.form.get("fmt"), core.available_formats(), "mp3")
+@@ -2287,6 +2736,7 @@ def upload():
+         "lang": (request.form.get("lang") if ocr_lang_ok(request.form.get("lang")) else "deu"),
+         "ocr": _choice(request.form.get("ocr"), ("auto", "off", "force"), "auto"),
+         "check": _choice(request.form.get("check"), ("on", "off"), "on"),
++        "skip": (request.form.get("skip") or "").replace("\r\n", "\n")[:5000],
+         "bgdesc": bgdesc, "keep": request.form.get("keep") == "1",
+         "status": "wartet", "done": 0, "total": 0, "error": "", "note": "",
+     }

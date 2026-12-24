@@ -1,0 +1,3 @@
+-r requirements.txt
+# Fuer die Tests werden ausserdem die Systemprogramme ffmpeg und poppler-utils (pdftotext) benoetigt:
+#   sudo apt install ffmpeg poppler-utils
